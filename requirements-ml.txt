@@ -1,0 +1,7 @@
+# Optional: only needed for the "Analyse with wav2vec2" button.
+# The simulator itself runs without these.
+# CPU-only torch (much smaller than the default CUDA build):
+--index-url https://download.pytorch.org/whl/cpu
+--extra-index-url https://pypi.org/simple
+torch
+transformers

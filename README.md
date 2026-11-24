@@ -1,0 +1,163 @@
+# FMCW Radar Simulator
+
+An interactive FMCW (frequency-modulated continuous-wave) radar simulator. Describe
+a radar the way a shop or datasheet does, put cars, people, drones, birds and
+helicopters in a 3-D scene, and watch the full processing chain in real time,
+including a **micro-Doppler spectrogram**. Then answer the practical question:
+**is a cheap radar good enough for my use, or do I need a better one?**
+
+## Run
+
+```powershell
+.venv\Scripts\python.exe -m pip install -r requirements.txt
+.venv\Scripts\python.exe main.py
+```
+
+Tests: `.venv\Scripts\python.exe -m pytest tests`
+
+## Describing a radar
+
+The **Radar** box has two tabs.
+
+**Datasheet (shop specs).** Enter the numbers a product page lists:
+
+| Datasheet field | Typical wording on a product page |
+|---|---|
+| Frequency band | "24 GHz", "60 GHz mmWave", "77 GHz" |
+| Detection range … for a target of X dBsm | "detects a person up to 8 m", "cars up to 150 m" (person ≈ 0 dBsm, car ≈ 10, small drone ≈ −15, bird ≈ −20) |
+| Range resolution | "range resolution 0.75 m" |
+| Max speed / speed resolution | "±100 km/h" (divide by 3.6 for m/s) |
+| Field of view, horizontal / vertical | "FOV 120° × 30°" |
+| Antennas | "2T4R" means 2 Tx × 4 Rx |
+| Update rate | "frame rate 20 Hz" |
+| Price | used for the comparison only |
+
+The simulator converts these into internal FMCW settings: bandwidth, chirp
+duration, samples, chirps and channels. It also calibrates the transmit power so
+the reference target reaches detection SNR at the stated range. If the specs
+can't all be met at once, for example a fine speed resolution at a fast update
+rate, an orange note explains the compromise. Use **Load an example radar…** to
+start from a typical product class: a budget 24 GHz motion sensor, a mid-range
+60 GHz sensor, a 77 GHz automotive corner radar, a 77 GHz long-range radar, or a
+professional drone-detection radar. These are illustrative values, not specific
+products.
+
+**Engineering (FMCW).** The internal settings, for when you want to tune them
+directly.
+
+Below the tabs, **What this radar can do** lists its detection range for a car, a
+person, a drone and a bird, plus its resolutions and limits.
+
+## "Will it work for me?": comparing radars
+
+1. Build the scene you care about in **Targets**, or pick one from **Scenario ▾**.
+2. Open the **Will it work for me?** tab. Every candidate radar becomes a column.
+   For every target in your scene, each column shows a verdict and these checks:
+   - **Detected:** how much of the time the target is detectable, following its motion over the time span you choose.
+   - **Detection range for its size:** compared with how far away the target actually goes.
+   - **Inside field of view:** horizontally and vertically. A car radar with a 10° vertical beam can't see a drone at 40 m altitude.
+   - **Speed measured correctly:** whether the target's speed is below the radar's max speed.
+   - **Moving parts visible (bird vs drone):** whether the speed resolution is fine enough to see wings, rotors or limbs, and whether fast blades alias.
+   - **Separated from other targets:** whether two targets sit in the same range *and* angle cell, so the radar can't tell them apart.
+3. Click a column to read *why* the radar got its score.
+4. Add your own candidates with **Add this radar to the comparison ➜** on the
+   Datasheet tab. Use **Load selected radar into the simulator** to watch one live.
+
+## Targets
+
+All targets live in 3-D. Altitude matters: the radar measures **slant range**, and
+the vertical field of view can miss high targets.
+
+| Type | What makes its signature (micro-Doppler) |
+|---|---|
+| Point reflector | none, just bulk Doppler |
+| Car | body, plus wheel-rim points whose speed ranges from 0 to 2v |
+| Pedestrian | torso, head, arms, knees and feet swinging at the gait rate (the classic "walking" pattern) |
+| Quadcopter drone | body plus 4 rotors × 2 blades spinning horizontally: steady, fast blade energy |
+| Fixed-wing drone | body and wings, plus a pusher propeller spinning in the vertical plane |
+| Helicopter | 5 m main-rotor blades (very fast tips, strong blade "flashes") plus a tail rotor |
+| Bird | body plus two flapping wings (2–10 Hz) with **flap-and-glide** cycles. The flapping stops while gliding, unlike a drone's rotors |
+| Flock of birds | 5 birds in formation, each with its own flap rate and phase |
+| Wind turbine | tower and nacelle at hub height, 3 long blades turning in the vertical plane |
+
+Motions are static/hovering, linear, back-and-forth (patrol) and circular (orbit).
+Heading 0° means moving away from the radar, and 90° means moving to the right.
+Click in the scene to move the selected target; its motion restarts from that
+point. Click a target to select it.
+
+## What you see (Live simulation tab)
+
+| Panel | What it shows |
+|---|---|
+| **Scene (top view)** | Radar at the origin looking along +y, beam edges, range rings, targets (with altitude labels), 1 s velocity vectors and trails, CFAR detections (cyan ×), and the spectrogram range gate. |
+| **Range-Doppler map** | Range FFT and Doppler FFT, summed over channels, with CFAR detections and true positions (circles). |
+| **Range-azimuth map** | A Bartlett beamformer over the antenna array, drawn as a bird's-eye image. |
+| **Micro-Doppler spectrogram** | STFT of the slow-time signal in a range gate that follows the selected target. The dashed line is its true bulk radial velocity. |
+| **Range-time / Range profile / IF signal** | Range profile over time, a single range profile, and the raw beat signal. |
+| **SNR budget** | Radar-equation SNR vs range for each target, and the CFAR threshold. |
+| **Table** | Ground truth per target: slant range, radial velocity, azimuth, elevation, position, predicted SNR, and whether it was detected. Orange means outside the beam or above the max speed. |
+
+All maps are in **dB above the thermal noise floor**.
+
+## wav2vec2 representation (optional, on demand)
+
+The **Analyse with wav2vec2…** button (in *Spectrogram & display*) runs
+`facebook/wav2vec2-base` on the last few seconds of the spectrogram's input signal and
+opens a window showing what the model "sees". It runs only when pressed, in the
+background, so the live simulation is not slowed down.
+
+It needs two extra packages (CPU-only torch, plus transformers). The first run also
+downloads the model (~360 MB):
+
+```powershell
+.venv\Scripts\python.exe -m pip install -r requirements-ml.txt
+```
+
+The model expects real 16 kHz audio, so the complex slow-time signal is converted
+first:
+
+1. Upsample it 2×.
+2. Shift it so every Doppler frequency is positive.
+3. Take the real part.
+
+Doppler becomes pitch: approaching targets sound lower, receding targets higher, and
+0 m/s sits at 4 kHz. The window shows:
+
+* the analysed signal's spectrogram,
+* the main patterns in the features as colours over time,
+* all 768 features as a heatmap,
+* a self-similarity matrix, where repeating patterns such as rotor flashes or
+  wingbeats show up as stripes.
+
+A slider picks one of the model's 12 layers. The kept signal restarts whenever the
+spectrogram's range gate moves to another target.
+
+## Radar model
+
+- Complex (I/Q) dechirped FMCW signal for a uniform linear receive array with λ/2
+  spacing (Tx × Rx virtual channels). The array measures the angle off its own
+  axis but not elevation, so detections are placed at their slant range.
+- The slow-time phase 4πR/λ is evaluated exactly for every chirp and every
+  scatterer, which produces the Doppler and micro-Doppler. The beat frequency and
+  angle are taken at mid-frame, so range migration within a frame is ignored.
+- Each scatterer's windowed beat tone is written straight into the range spectrum
+  using the exact DFT of a Hann-windowed tone (±12 bins). A test checks this
+  against a full FFT. It's what keeps large radars fast enough to run live.
+- Amplitudes come from the radar range equation with a Gaussian beam in azimuth
+  and elevation. Noise is kT₀·F·Fs. Targets beyond max range are removed, as an IF
+  anti-alias filter would do.
+- Processing: range FFT → optional static clutter removal (MTI) → Doppler FFT →
+  2-D CA-CFAR → per-detection angle estimate.
+- The spectrogram assumes continuous chirping (PRF = 1/T_chirp).
+
+## Things to try
+
+- Load **Scenario ▸ Bird vs quadcopter**. They fly side by side at the same speed,
+  and only the spectrogram tells them apart: the bird's flapping stops while it
+  glides, and the drone's rotor energy never stops.
+- Compare the radars on the **Airspace** scenario. Car radars fail on aerial
+  targets because of their narrow vertical field of view, not their range.
+- Load the professional radar. In the comparison it can't separate the bird and
+  the quadcopter flying side by side: angle resolution is about 14° with 8 channels.
+- Turn on **MTI**. Clutter disappears, but so do static and very slow targets.
+- Set a car's speed above the radar's max speed and watch it wrap around in Doppler.
