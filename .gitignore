@@ -1,0 +1,11 @@
+# Personal documentation (kept locally, not uploaded)
+docs/
+
+# Python environment and caches
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+
+# IDE settings (machine-specific)
+.idea/
