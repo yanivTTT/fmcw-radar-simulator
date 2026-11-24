@@ -1,0 +1,119 @@
+import numpy as np
+import pytest
+
+from radar_sim import RadarParams, RadarSimulator, Target
+from radar_sim.datasheet import (EXAMPLE_SPECS, RadarSpec, detection_range_m, evaluate,
+                                 spec_to_params)
+from radar_sim.simulator import _look_angles, _slant_range
+from radar_sim.targets import (BIRDS_PER_FLOCK, KINDS, MOTIONS, SCENARIOS, make_preset,
+                               make_scenario)
+
+
+def test_range_domain_synthesis_matches_fft_of_time_signal():
+    """The analytic range spectrum must equal FFT(window * time-domain beat signal)."""
+    radar = RadarParams(samples_per_chirp=128, chirps_per_frame=16, num_rx_channels=4)
+    simulator = RadarSimulator(radar, make_scenario(list(SCENARIOS)[1]), seed=0)
+    chirp_times_s = np.arange(radar.chirps_per_frame) * radar.chirp_duration_s
+    positions_m, rcs_m2, _ = simulator._all_scatterers(chirp_times_s, include_clutter=False)
+    spectra, _ = simulator._synthesize_range_spectra(positions_m, rcs_m2)
+
+    # brute force: build every ADC sample with the same model, then FFT over fast time
+    range_per_chirp = _slant_range(positions_m)
+    mid = radar.chirps_per_frame // 2
+    mid_range, azimuth, elevation, direction_cosine = _look_angles(positions_m[:, mid])
+    amplitude = np.sqrt(radar.snr_per_sample(mid_range, rcs_m2,
+                                             radar.beam_gain(azimuth, elevation)))
+    amplitude = np.where(mid_range < radar.max_range_m * 0.999, amplitude, 0.0)
+    chirp_phasor = amplitude[:, None] * np.exp(1j * 4 * np.pi * range_per_chirp
+                                               / radar.wavelength_m)
+    antenna_phasor = np.exp(1j * np.pi * np.outer(direction_cosine,
+                                                  np.arange(radar.num_rx_channels)))
+    beat_tone = np.exp(1j * 2 * np.pi * np.outer(mid_range / radar.range_resolution_m,
+                                                 np.arange(radar.samples_per_chirp))
+                       / radar.samples_per_chirp)
+    adc_cube = np.einsum("sm,sk,sn->kmn", chirp_phasor, antenna_phasor, beat_tone)
+    reference = np.fft.fft(adc_cube * simulator.range_window, axis=2)
+    relative_error = np.max(np.abs(spectra - reference)) / np.max(np.abs(reference))
+    assert relative_error < 2e-3
+
+
+def test_altitude_gives_slant_range():
+    target = Target(kind="point", motion="static", start_x_m=0.0, start_y_m=40.0,
+                    altitude_m=30.0, speed_mps=0, rcs_dbsm=10)
+    simulator = RadarSimulator(RadarParams(), [target], seed=1)
+    simulator.clutter_enabled = False
+    frame = simulator.step(0.0)
+    range_bin = np.unravel_index(np.argmax(frame.range_doppler_db),
+                                 frame.range_doppler_db.shape)[0]
+    radar = simulator.params
+    assert abs(radar.range_bin_centers_m()[range_bin] - 50.0) <= radar.range_resolution_m
+    assert abs(frame.truth[0].elevation_deg - np.degrees(np.arctan2(30, 40))) < 0.1
+
+
+def test_narrow_vertical_beam_loses_high_targets():
+    target = Target(kind="point", motion="static", start_x_m=0.0, start_y_m=40.0,
+                    altitude_m=30.0, speed_mps=0)
+    wide = RadarSimulator(RadarParams(elevation_beamwidth_deg=90), [target]).ground_truth(0.0)[0]
+    narrow = RadarSimulator(RadarParams(elevation_beamwidth_deg=10), [target]).ground_truth(0.0)[0]
+    assert narrow.snr_db < wide.snr_db - 20
+
+
+@pytest.mark.parametrize("kind", KINDS)
+@pytest.mark.parametrize("motion", MOTIONS)
+def test_every_kind_and_motion_produces_valid_scatterers(kind, motion):
+    target = make_preset(kind)
+    target.motion = motion
+    positions_m, rcs_m2 = target.scatterers(np.linspace(0, 2, 50))
+    assert positions_m.ndim == 3 and positions_m.shape[1:] == (50, 3)
+    assert np.all(np.isfinite(positions_m)) and np.all(rcs_m2 > 0)
+    assert np.isclose(rcs_m2.sum(), target.total_rcs_m2())
+
+
+def test_flock_rcs_is_per_bird():
+    bird = make_preset("bird")
+    flock = make_preset("flock")
+    flock.rcs_dbsm = bird.rcs_dbsm
+    assert np.isclose(flock.total_rcs_m2(), BIRDS_PER_FLOCK * bird.total_rcs_m2())
+
+
+def test_gliding_bird_wings_stop_moving():
+    bird = make_preset("bird")
+    bird.motion, bird.flapping_fraction = "static", 0.5
+    flapping_times = np.linspace(0.2, 0.5, 100)     # first half of the 1.5 s cycle
+    gliding_times = np.linspace(0.9, 1.3, 100)      # second half
+
+    def largest_range_change(times_s):
+        return np.ptp(_slant_range(bird.scatterers(times_s)[0]), axis=1).max()
+
+    assert largest_range_change(flapping_times) > 0.1
+    assert largest_range_change(gliding_times) < 1e-6
+
+
+def test_spec_to_params_honours_the_datasheet():
+    spec = RadarSpec(frequency_ghz=24, detection_range_m=60, reference_rcs_dbsm=0,
+                     range_resolution_m=0.5, max_speed_mps=20, speed_resolution_mps=0.3,
+                     horizontal_fov_deg=60, vertical_fov_deg=30, num_tx_antennas=2,
+                     num_rx_antennas=4, update_rate_hz=10)
+    radar, notes = spec_to_params(spec)
+    assert notes == []
+    assert np.isclose(radar.range_resolution_m, 0.5)
+    assert np.isclose(radar.max_velocity_mps, 20)
+    assert radar.velocity_resolution_mps <= 0.3
+    assert radar.num_rx_channels == 8
+    assert np.isclose(detection_range_m(radar, 1.0), 60.0, rtol=1e-6)
+    assert radar.max_range_m >= 60
+
+
+def test_cheap_radar_misses_far_targets_but_pro_radar_sees_them():
+    targets = make_scenario("Airspace: drones vs birds")
+    cheap_radar, _ = spec_to_params(EXAMPLE_SPECS[0])
+    pro_radar, _ = spec_to_params(EXAMPLE_SPECS[-1])
+    assert all(e.detected_fraction == 0 for e in evaluate(cheap_radar, targets, duration_s=10))
+    assert all(e.detected_fraction > 0.95 for e in evaluate(pro_radar, targets, duration_s=10))
+
+
+def test_evaluation_flags_speed_aliasing():
+    fast_car = Target(kind="car", motion="linear", start_x_m=0, start_y_m=20, speed_mps=30,
+                      heading_deg=0)
+    evaluation = evaluate(RadarParams(), [fast_car], duration_s=2)[0]   # max speed ~24 m/s
+    assert not evaluation.speed_measured_ok and evaluation.verdict != "good"

@@ -1,0 +1,563 @@
+"""FMCW radar signal simulation and processing chain.
+
+Per frame:
+    scatterers (3-D) -> range spectrum per (rx channel, chirp), synthesised directly from
+    the exact DFT of each windowed beat tone (equivalent to IF samples + range FFT) + noise
+    -> [static clutter removal] -> Doppler FFT -> range-Doppler map
+    -> CA-CFAR detections -> angle estimate per detection (Bartlett beamformer)
+    -> range-azimuth map (spatial covariance + beamforming)
+
+Continuously (independent of frames):
+    slow-time signal at PRF = 1/chirp duration inside a range gate -> STFT
+    -> micro-Doppler spectrogram.
+
+All power maps are normalised so that the thermal noise floor sits at 0 dB.
+
+Array shapes use these letters:
+    K = rx channels, M = chirps per frame, N = samples per chirp (= range bins),
+    S = scatterers, T = time samples, A = angles in the beamforming grid.
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+
+import numpy as np
+
+from .config import RadarParams
+from .targets import Target
+
+_TINY = 1e-12                  # keeps log10 away from zero
+KERNEL_HALF_WIDTH_BINS = 12    # range bins kept each side of a target (Hann sidelobes < -70 dB)
+
+
+def _hann_window_dft(bin_offset, num_bins):
+    """DFT of a periodic-Hann-windowed complex tone, `bin_offset` bins away from the tone.
+
+    sum_n w_n exp(j 2 pi bin_offset n / N), with w_n = 0.5 - 0.5 cos(2 pi n / N).
+    The Hann window is three complex exponentials, so this is three Dirichlet kernels.
+    """
+    def dirichlet_kernel(offset):
+        denominator = np.sin(np.pi * offset / num_bins)
+        at_peak = np.abs(denominator) < 1e-9
+        ratio = np.sin(np.pi * offset) / np.where(at_peak, 1.0, denominator)
+        return (np.where(at_peak, float(num_bins), ratio)
+                * np.exp(1j * np.pi * offset * (num_bins - 1) / num_bins))
+    return (0.5 * dirichlet_kernel(bin_offset) - 0.25 * dirichlet_kernel(bin_offset + 1)
+            - 0.25 * dirichlet_kernel(bin_offset - 1))
+
+
+def _power(values):
+    """|x|^2 (cheaper than np.abs(x) ** 2)."""
+    return values.real * values.real + values.imag * values.imag
+
+
+def _slant_range(positions_m):
+    """Straight-line distance from the radar to positions (..., 3)."""
+    return np.maximum(np.sqrt(np.einsum("...i,...i->...", positions_m, positions_m)), 1e-3)
+
+
+def _look_angles(positions_m):
+    """Slant range, azimuth, elevation and array direction cosine of positions (..., 3).
+
+    The Rx array lies along x, so the phase step between antennas depends on the
+    direction cosine x / R (= sin(azimuth) * cos(elevation)), not on the azimuth alone.
+    """
+    x, y, z = positions_m[..., 0], positions_m[..., 1], positions_m[..., 2]
+    ground_range = np.hypot(x, y)
+    slant_range = np.maximum(np.hypot(ground_range, z), 1e-3)
+    azimuth = np.arctan2(x, y)
+    elevation = np.arctan2(z, ground_range)
+    return slant_range, azimuth, elevation, x / slant_range
+
+
+@dataclass
+class Detection:
+    range_m: float
+    velocity_mps: float
+    azimuth_deg: float
+    x_m: float
+    y_m: float
+    power_db: float
+
+
+@dataclass
+class TargetTruth:
+    name: str
+    x_m: float
+    y_m: float
+    z_m: float
+    range_m: float                  # slant range
+    radial_velocity_mps: float      # + = moving away
+    azimuth_deg: float
+    elevation_deg: float
+    snr_db: float                   # predicted SNR after range + Doppler FFT
+    detected: bool
+
+
+@dataclass
+class FrameResult:
+    time_s: float
+    if_samples: np.ndarray            # (N,) raw beat signal of rx 0 / chirp 0
+    range_profile_db: np.ndarray      # (N,)
+    range_doppler_db: np.ndarray      # (N range bins, M Doppler bins)
+    range_azimuth_db: np.ndarray      # (ny, nx) bird's-eye image
+    spectrogram_columns_db: np.ndarray       # (new columns, STFT window)
+    spectrogram_column_times_s: np.ndarray   # (new columns,)
+    detections: list[Detection] = field(default_factory=list)
+    truth: list[TargetTruth] = field(default_factory=list)
+
+
+def make_clutter(seed: int = 7):
+    """Static environment: random ground clutter plus a few strong discrete reflectors."""
+    random = np.random.default_rng(seed)
+    count = 45
+    range_m = random.uniform(8.0, 170.0, count)
+    azimuth = np.radians(random.uniform(-65.0, 65.0, count))
+    rcs_dbsm = random.uniform(-15.0, 5.0, count)
+    strong = np.array([[-25.0, 60.0, 18.0], [30.0, 95.0, 15.0], [-12.0, 140.0, 20.0]])  # x, y, dBsm
+    ground_xy = np.concatenate([np.stack([range_m * np.sin(azimuth), range_m * np.cos(azimuth)],
+                                         axis=1), strong[:, :2]])
+    positions_m = np.concatenate([ground_xy, np.zeros((ground_xy.shape[0], 1))], axis=1)
+    rcs_m2 = 10 ** (np.concatenate([rcs_dbsm, strong[:, 2]]) / 10.0)
+    return positions_m, rcs_m2
+
+
+def _box_sum(power_map, half_rows, half_cols):
+    """Sum over a (2*half_rows+1) x (2*half_cols+1) box around every cell.
+
+    Rows (range) reflect at the edges; columns (Doppler) wrap around, because
+    Doppler is circular (aliasing).
+    """
+    padded = np.pad(power_map, ((half_rows, half_rows), (0, 0)), mode="reflect")
+    padded = np.pad(padded, ((0, 0), (half_cols, half_cols)), mode="wrap")
+    running = np.cumsum(padded, axis=0)
+    running = np.concatenate([np.zeros((1, running.shape[1])), running], axis=0)
+    row_sums = running[2 * half_rows + 1:] - running[:-2 * half_rows - 1]
+    running = np.cumsum(row_sums, axis=1)
+    running = np.concatenate([np.zeros((running.shape[0], 1)), running], axis=1)
+    return running[:, 2 * half_cols + 1:] - running[:, :-2 * half_cols - 1]
+
+
+def ca_cfar_2d(power_map, guard_cells=(2, 2), training_cells=(8, 4), threshold_db=13.0):
+    """Cell-averaging CFAR on a (range, Doppler) power map. Returns a boolean mask.
+
+    For every cell, the noise level is the mean of the training cells around it
+    (skipping the guard cells next to it). A cell is a detection when it is
+    `threshold_db` above that local noise AND is a local maximum.
+    """
+    guard_rows, guard_cols = guard_cells
+    outer_rows = min(guard_rows + training_cells[0], power_map.shape[0] - 1)
+    outer_cols = guard_cols + training_cells[1]
+    guard_rows = min(guard_rows, outer_rows - 1)
+    outer_sum = _box_sum(power_map, outer_rows, outer_cols)
+    guard_sum = _box_sum(power_map, guard_rows, guard_cols)
+    num_training = ((2 * outer_rows + 1) * (2 * outer_cols + 1)
+                    - (2 * guard_rows + 1) * (2 * guard_cols + 1))
+    local_noise = (outer_sum - guard_sum) / num_training
+    above_threshold = power_map > local_noise * 10 ** (threshold_db / 10.0)
+    # keep only local maxima (3x3 neighbourhood, Doppler wraps)
+    is_peak = np.ones_like(above_threshold)
+    for row_shift in (-1, 0, 1):
+        for col_shift in (-1, 0, 1):
+            if row_shift == 0 and col_shift == 0:
+                continue
+            neighbour = np.roll(np.roll(power_map, row_shift, axis=0), col_shift, axis=1)
+            is_peak &= power_map >= neighbour
+    return above_threshold & is_peak
+
+
+class RadarSimulator:
+    def __init__(self, params: RadarParams | None = None, targets: list[Target] | None = None,
+                 seed: int | None = None):
+        self.params = params or RadarParams()
+        self.targets: list[Target] = targets if targets is not None else []
+        self.noise_enabled = True
+        self.clutter_enabled = True
+        self.mti_enabled = False                  # static clutter removal
+        self.cfar_enabled = True
+        self.cfar_threshold_db = 13.0
+        self.spectrogram_gate_mode = "target"     # "target" (follow selected target) or "all"
+        self.spectrogram_gate_width_m = 4.0
+        self.spectrogram_target_index = 0
+        self.stft_window_chirps = 256
+        self.stft_hop_chirps = 64
+        self.slow_time_history_s = 10.0           # raw slow-time kept for on-demand analysis
+        self.max_detections = 64
+        self.random = np.random.default_rng(seed)
+        self.clutter_positions_m, self.clutter_rcs_m2 = make_clutter()
+        self.reconfigure()
+
+    # ----------------------------------------------------------------- setup
+    def reconfigure(self):
+        """Rebuild everything that depends on the radar parameters."""
+        radar = self.params
+        num_samples = radar.samples_per_chirp
+        # periodic Hann: its DFT is three Dirichlet kernels, used for analytic synthesis
+        self.range_window = (0.5 - 0.5 * np.cos(2 * np.pi * np.arange(num_samples)
+                                                / num_samples)).astype(np.float32)
+        self.kernel_bin_offsets = np.arange(-KERNEL_HALF_WIDTH_BINS, KERNEL_HALF_WIDTH_BINS + 1)
+        if 2 * KERNEL_HALF_WIDTH_BINS + 1 > num_samples:
+            self.kernel_bin_offsets = np.arange(num_samples) - num_samples // 2
+        self.doppler_window = np.hanning(radar.chirps_per_frame).astype(np.float32)
+        self.antenna_taper = np.hanning(radar.num_rx_channels + 2)[1:-1]
+        self.stft_window = np.hanning(self.stft_window_chirps)
+        self.rx_channel_index = np.arange(radar.num_rx_channels)
+        # beamforming grid: steering vector a(theta) for every angle, shape (A, K)
+        self.angle_grid_deg = np.arange(-90.0, 90.5, 1.0)
+        self.steering_vectors = np.exp(1j * np.pi * np.outer(
+            np.sin(np.radians(self.angle_grid_deg)), self.rx_channel_index))
+        # noise power after each processing step -> dividing by it puts noise at 0 dB
+        self.noise_power_range_fft = float(np.sum(self.range_window.astype(float) ** 2))
+        self.noise_power_range_doppler = (self.noise_power_range_fft
+                                          * float(np.sum(self.doppler_window.astype(float) ** 2))
+                                          * radar.num_rx_channels)
+        self.noise_power_range_azimuth = (self.noise_power_range_fft * radar.chirps_per_frame
+                                          * float(np.sum(self.antenna_taper ** 2)))
+        self.noise_power_stft = float(np.sum(self.stft_window ** 2))
+        self._build_bird_eye_lookup()
+        self._clutter_cache = None         # static clutter (range spectrum, IF), built lazily
+        self.reset()
+
+    def _build_bird_eye_lookup(self):
+        """For every (x, y) pixel of the bird's-eye image: which range bin and angle it shows."""
+        radar = self.params
+        max_range = radar.max_range_m
+        pixel_m = max(max_range / 200.0, radar.range_resolution_m)
+        self.bird_eye_x_m = np.arange(-max_range, max_range + pixel_m / 2, pixel_m)
+        self.bird_eye_y_m = np.arange(0.0, max_range + pixel_m / 2, pixel_m)
+        grid_x, grid_y = np.meshgrid(self.bird_eye_x_m, self.bird_eye_y_m)
+        pixel_range = np.hypot(grid_x, grid_y)
+        pixel_angle_deg = np.degrees(np.arctan2(grid_x, grid_y))
+        self.bird_eye_range_bin = np.clip(np.round(pixel_range / radar.range_resolution_m)
+                                          .astype(int), 0, radar.samples_per_chirp - 1)
+        self.bird_eye_angle_bin = np.clip(np.round(pixel_angle_deg - self.angle_grid_deg[0])
+                                          .astype(int), 0, self.angle_grid_deg.size - 1)
+        self.bird_eye_in_range = pixel_range < max_range
+
+    def reset(self):
+        self._next_slow_time_s = 0.0
+        self._slow_time_buffer = np.zeros(0, dtype=complex)   # samples not yet used by the STFT
+        self.clear_slow_time_history()
+
+    def clear_slow_time_history(self):
+        """Forget the kept slow-time signal (e.g. when the gate moves to another target)."""
+        self._slow_time_history = np.zeros(0, dtype=complex)
+        self._slow_time_history_end_s = self._next_slow_time_s
+
+    def recent_slow_time(self, duration_s: float):
+        """The most recent gated slow-time samples (complex, one per chirp).
+
+        Returns (samples, time of the first sample [s]). Fewer samples are returned
+        when less history is available.
+        """
+        radar = self.params
+        count = min(int(round(duration_s * radar.chirp_repetition_freq_hz)),
+                    self._slow_time_history.size)
+        samples = self._slow_time_history[self._slow_time_history.size - count:].copy()
+        start_s = self._slow_time_history_end_s - count * radar.chirp_duration_s
+        return samples, start_s
+
+    @property
+    def spectrogram_velocity_bins_mps(self):
+        window = self.stft_window_chirps
+        return (np.arange(window) - window // 2) / window * 2.0 * self.params.max_velocity_mps
+
+    # ------------------------------------------------------------ scatterers
+    def _all_scatterers(self, times_s, include_clutter=True):
+        """Positions (S, T, 3), RCS (S,) and owning target index (S,) (-1 = clutter)."""
+        positions, rcs, owner = [], [], []
+        for index, target in enumerate(self.targets):
+            target_positions, target_rcs = target.scatterers(times_s)
+            positions.append(target_positions)
+            rcs.append(target_rcs)
+            owner.append(np.full(target_rcs.size, index))
+        if self.clutter_enabled and include_clutter:
+            num_clutter = self.clutter_positions_m.shape[0]
+            positions.append(np.broadcast_to(self.clutter_positions_m[:, None, :],
+                                             (num_clutter, np.size(times_s), 3)))
+            rcs.append(self.clutter_rcs_m2)
+            owner.append(np.full(num_clutter, -1))
+        if not positions:
+            return np.zeros((0, np.size(times_s), 3)), np.zeros(0), np.zeros(0, dtype=int)
+        return np.concatenate(positions, axis=0), np.concatenate(rcs), np.concatenate(owner)
+
+    # ------------------------------------------------------------- data cube
+    def simulate_range_cube(self, frame_start_s: float):
+        """Range-FFT output (rx, chirp, range bin) and the raw IF samples of rx 0 / chirp 0.
+
+        Instead of synthesising every ADC sample and running the range FFT, each
+        scatterer's windowed beat tone is written straight into the range spectrum
+        (its exact Hann-window DFT, kept within KERNEL_HALF_WIDTH_BINS of the peak).
+        The result is the same, at a fraction of the cost for large radars.
+        """
+        radar = self.params
+        chirp_start_times_s = frame_start_s + np.arange(radar.chirps_per_frame) * radar.chirp_duration_s
+        positions_m, rcs_m2, _ = self._all_scatterers(chirp_start_times_s, include_clutter=False)
+        num_rx, num_chirps, num_samples = (radar.num_rx_channels, radar.chirps_per_frame,
+                                           radar.samples_per_chirp)
+        range_cube = np.zeros((num_rx, num_chirps, num_samples), dtype=np.complex64)
+        if_samples = np.zeros(num_samples, dtype=complex)
+        if rcs_m2.size:
+            target_spectra, target_if = self._synthesize_range_spectra(positions_m, rcs_m2)
+            range_cube += target_spectra
+            if_samples += target_if
+        if self.clutter_enabled:
+            # static returns are identical on every chirp: synthesise once, broadcast
+            if self._clutter_cache is None:
+                clutter_positions = np.broadcast_to(
+                    self.clutter_positions_m[:, None, :], (self.clutter_positions_m.shape[0], 1, 3))
+                self._clutter_cache = self._synthesize_range_spectra(clutter_positions,
+                                                                     self.clutter_rcs_m2)
+            range_cube += self._clutter_cache[0]
+            if_samples += self._clutter_cache[1]
+        if self.noise_enabled:
+            # unit-power white noise per ADC sample -> variance sum(w^2) per range bin
+            noise = self.random.standard_normal(2 * num_rx * num_chirps * num_samples,
+                                                dtype=np.float32)
+            noise *= np.float32(np.sqrt(0.5 * self.noise_power_range_fft))
+            range_cube += noise.view(np.complex64).reshape(num_rx, num_chirps, num_samples)
+            if_samples += (self.random.standard_normal(num_samples)
+                           + 1j * self.random.standard_normal(num_samples)) * np.sqrt(0.5)
+        return range_cube, if_samples
+
+    def _synthesize_range_spectra(self, positions_m, rcs_m2):
+        """Range spectra (K, M, N) and rx0/chirp0 IF samples (N,) for scatterers at (S, M, 3)."""
+        radar = self.params
+        num_rx, num_samples = radar.num_rx_channels, radar.samples_per_chirp
+        num_chirps = positions_m.shape[1]
+        range_per_chirp_m = _slant_range(positions_m)                         # (S, M)
+        mid = num_chirps // 2
+        mid_range_m, mid_azimuth, mid_elevation, mid_direction_cosine = _look_angles(
+            positions_m[:, mid])
+        amplitude = np.sqrt(radar.snr_per_sample(mid_range_m, rcs_m2,
+                                                 radar.beam_gain(mid_azimuth, mid_elevation)))
+        within_max_range = (mid_range_m < radar.max_range_m * 0.999) & (amplitude > 0)  # IF filter
+        # Doppler: exact carrier phase 4 pi R / lambda on every chirp (-> Doppler, micro-Doppler).
+        # Beat frequency and angle use the mid-frame range (range migration is neglected).
+        chirp_phasor = amplitude[:, None] * np.exp(
+            1j * 4 * np.pi * range_per_chirp_m / radar.wavelength_m)          # (S, M)
+        antenna_phasor = np.exp(1j * np.pi * np.outer(mid_direction_cosine,
+                                                      self.rx_channel_index))  # (S, K)
+        beat_freq_in_bins = mid_range_m / radar.range_resolution_m             # = f_beat N / Fs
+
+        # work in (range bin, chirp, rx) layout so each scatterer writes contiguous rows
+        spectra = np.zeros((num_samples, num_chirps, num_rx), dtype=np.complex64)
+        peak_bin = np.round(beat_freq_in_bins).astype(int)
+        kernel_bins = peak_bin[:, None] + self.kernel_bin_offsets[None, :]    # (S, B)
+        kernel_values = _hann_window_dft(beat_freq_in_bins[:, None] - kernel_bins,
+                                         num_samples).astype(np.complex64)     # (S, B)
+        kernel_bins %= num_samples
+        chirp_antenna_coeff = (chirp_phasor[:, :, None]
+                               * antenna_phasor[:, None, :]).astype(np.complex64)  # (S, M, K)
+        for s in np.nonzero(within_max_range)[0]:
+            spectra[kernel_bins[s]] += (kernel_values[s][:, None, None]
+                                        * chirp_antenna_coeff[s][None])
+        spectra = spectra.transpose(2, 1, 0)                                   # -> (K, M, N)
+
+        # raw IF samples of rx 0, chirp 0 (for the "IF signal" tab)
+        tones = np.exp(1j * 2 * np.pi * np.outer(beat_freq_in_bins[within_max_range],
+                                                 np.arange(num_samples)) / num_samples)
+        if np.any(within_max_range):
+            if_samples = (chirp_phasor[within_max_range, 0]
+                          * antenna_phasor[within_max_range, 0]) @ tones
+        else:
+            if_samples = np.zeros(num_samples, complex)
+        return spectra, if_samples
+
+    # ------------------------------------------------------- slow-time chain
+    def _slow_time_signal(self, end_time_s: float):
+        """Slow-time samples (one per chirp) inside the range gate, from the last sample to end_time_s."""
+        radar = self.params
+        chirp_s = radar.chirp_duration_s
+        num_new = int(np.floor((end_time_s - self._next_slow_time_s) / chirp_s))
+        if num_new <= 0:
+            return np.zeros(0, dtype=complex), self._next_slow_time_s
+        max_new = 1 << 14
+        if num_new > max_new:                      # too far behind: skip ahead
+            self._next_slow_time_s += (num_new - max_new) * chirp_s
+            self._slow_time_buffer = np.zeros(0, dtype=complex)
+            self.clear_slow_time_history()         # the kept signal would have a gap
+            num_new = max_new
+        sample_times_s = self._next_slow_time_s + np.arange(num_new) * chirp_s
+        self._next_slow_time_s = sample_times_s[-1] + chirp_s
+        positions_m, rcs_m2, _ = self._all_scatterers(sample_times_s, include_clutter=False)
+
+        target_index = self.spectrogram_target_index
+        gated = self.spectrogram_gate_mode == "target" and 0 <= target_index < len(self.targets)
+        gate_half_width_m = max(self.spectrogram_gate_width_m / 2.0, radar.range_resolution_m)
+        if gated:
+            body_centre, _, _ = self.targets[target_index].body_state(sample_times_s)
+            gate_centre_m = _slant_range(body_centre)
+
+        def range_gate_weight(range_m):
+            """Flat-top gate: 1 inside, falls to half amplitude at +/- half width."""
+            if not gated:
+                return 1.0
+            offset_sq = ((range_m - gate_centre_m[None, :]) / gate_half_width_m) ** 2
+            return 1.0 / (1.0 + offset_sq ** 4)
+
+        signal = np.zeros(num_new, dtype=complex)
+        if rcs_m2.size:
+            range_m = _slant_range(positions_m)                            # (S, T)
+            # radar-equation amplitude varies slowly: evaluate it once per chunk
+            mid = num_new // 2
+            _, azimuth, elevation, _ = _look_angles(positions_m[:, mid])
+            amplitude = np.sqrt(radar.snr_per_sample(range_m[:, mid], rcs_m2,
+                                                     radar.beam_gain(azimuth, elevation))
+                                * radar.samples_per_chirp)   # x N: coherent gain of the range FFT
+            amplitude = (amplitude[:, None] * (range_m < radar.max_range_m * 0.999)
+                         * range_gate_weight(range_m))
+            signal = np.sum(amplitude * np.exp(1j * 4 * np.pi * range_m / radar.wavelength_m),
+                            axis=0)
+        if self.clutter_enabled:
+            # static scatterers: a constant complex value, only the gate varies in time
+            clutter_range, clutter_az, clutter_el, _ = _look_angles(self.clutter_positions_m)
+            clutter_amplitude = np.sqrt(radar.snr_per_sample(
+                clutter_range, self.clutter_rcs_m2, radar.beam_gain(clutter_az, clutter_el))
+                * radar.samples_per_chirp)
+            clutter_amplitude = np.where(clutter_range < radar.max_range_m * 0.999,
+                                         clutter_amplitude, 0.0)
+            clutter_value = clutter_amplitude * np.exp(
+                1j * 4 * np.pi * clutter_range / radar.wavelength_m)
+            if gated:
+                signal = signal + clutter_value @ range_gate_weight(clutter_range[:, None])
+            else:
+                signal = signal + np.full(num_new, clutter_value.sum())
+        if self.noise_enabled:
+            signal = signal + (self.random.standard_normal(num_new)
+                               + 1j * self.random.standard_normal(num_new)) * np.sqrt(0.5)
+        return signal, sample_times_s[0]
+
+    def _spectrogram(self, end_time_s: float):
+        """STFT of the slow-time signal: returns new columns (dB) and their times."""
+        radar = self.params
+        new_samples, first_new_time_s = self._slow_time_signal(end_time_s)
+        if new_samples.size:
+            # keep the last slow_time_history_s seconds of raw signal for on-demand analysis
+            max_kept = int(self.slow_time_history_s * radar.chirp_repetition_freq_hz)
+            self._slow_time_history = np.concatenate(
+                [self._slow_time_history, new_samples])[-max_kept:]
+            self._slow_time_history_end_s = (first_new_time_s
+                                             + new_samples.size * radar.chirp_duration_s)
+        buffer_start_s = first_new_time_s - self._slow_time_buffer.size * radar.chirp_duration_s
+        samples = np.concatenate([self._slow_time_buffer, new_samples])
+        window, hop = self.stft_window_chirps, self.stft_hop_chirps
+        if samples.size < window:
+            self._slow_time_buffer = samples
+            return np.zeros((0, window)), np.zeros(0)
+        num_columns = (samples.size - window) // hop + 1
+        segment_index = np.arange(num_columns)[:, None] * hop + np.arange(window)[None, :]
+        segments = samples[segment_index]                              # (columns, window)
+        if self.mti_enabled:
+            segments = segments - segments.mean(axis=1, keepdims=True)  # zero-Doppler notch
+        spectrum = np.fft.fftshift(np.fft.fft(segments * self.stft_window[None, :], axis=1),
+                                   axes=1)
+        columns_db = 10 * np.log10(np.abs(spectrum) ** 2 / self.noise_power_stft + _TINY)
+        column_times_s = buffer_start_s + (np.arange(num_columns) * hop + window / 2) \
+            * radar.chirp_duration_s
+        self._slow_time_buffer = samples[num_columns * hop:]            # keep for overlap
+        return columns_db, column_times_s
+
+    # ------------------------------------------------------------ main step
+    def step(self, time_s: float) -> FrameResult:
+        """Simulate and process one frame starting at time_s."""
+        range_cube, if_samples = self.simulate_range_cube(time_s)       # (K, M, N) after range FFT
+        if self.mti_enabled:
+            # static clutter removal: subtract the average over chirps (zero-Doppler notch)
+            range_cube = range_cube - range_cube.mean(axis=1, keepdims=True)
+        range_profile = np.mean(_power(range_cube), axis=(0, 1)) / self.noise_power_range_fft
+
+        # Doppler FFT over chirps, then add the power of all rx channels
+        range_doppler_cube = np.fft.fftshift(
+            np.fft.fft(range_cube * self.doppler_window[None, :, None], axis=1), axes=1)
+        range_doppler_power = (np.sum(_power(range_doppler_cube), axis=0)
+                               / self.noise_power_range_doppler).T     # (range bin, Doppler bin)
+
+        # range-azimuth: spatial covariance per range bin + Bartlett beamformer a^H R a
+        tapered = (range_cube * self.antenna_taper[:, None, None].astype(np.float32)
+                   ).transpose(2, 0, 1)                                 # (N, K, M)
+        spatial_covariance = tapered @ np.conj(tapered).transpose(0, 2, 1)   # (N, K, K)
+        steering = self.steering_vectors.astype(np.complex64)                 # (A, K)
+        range_angle_power = np.real(np.sum((spatial_covariance @ steering.T)
+                                           * np.conj(steering.T)[None], axis=1)
+                                    ).T / self.noise_power_range_azimuth      # (A, N)
+        range_angle_power = np.maximum(range_angle_power, 0.0)   # float32 round-off can dip < 0
+        bird_eye_power = range_angle_power[self.bird_eye_angle_bin, self.bird_eye_range_bin]
+        bird_eye_power = np.where(self.bird_eye_in_range, bird_eye_power, _TINY)
+
+        detections = (self._detect(range_doppler_power, range_doppler_cube)
+                      if self.cfar_enabled else [])
+        spectrogram_db, spectrogram_times_s = self._spectrogram(time_s)
+
+        return FrameResult(
+            time_s=time_s,
+            if_samples=if_samples,
+            range_profile_db=10 * np.log10(range_profile + _TINY),
+            range_doppler_db=10 * np.log10(range_doppler_power + _TINY),
+            range_azimuth_db=10 * np.log10(bird_eye_power + _TINY),
+            spectrogram_columns_db=spectrogram_db,
+            spectrogram_column_times_s=spectrogram_times_s,
+            detections=detections,
+            truth=self.ground_truth(time_s, detections),
+        )
+
+    def _detect(self, range_doppler_power, range_doppler_cube):
+        """CFAR + angle estimate. The array only measures the angle off its axis, not
+        elevation, so detections are placed at (slant range, that angle) on the ground."""
+        radar = self.params
+        mask = ca_cfar_2d(range_doppler_power, threshold_db=self.cfar_threshold_db)
+        range_bins, doppler_bins = np.nonzero(mask)
+        if range_bins.size == 0:
+            return []
+        strongest_first = np.argsort(range_doppler_power[range_bins, doppler_bins])[::-1]
+        strongest_first = strongest_first[: self.max_detections]
+        range_bins, doppler_bins = range_bins[strongest_first], doppler_bins[strongest_first]
+        ranges_m = radar.range_bin_centers_m()[range_bins]
+        velocities_mps = radar.velocity_bin_centers_mps()[doppler_bins]
+        # one antenna snapshot per detection, beamformed over the angle grid
+        snapshots = range_doppler_cube[:, doppler_bins, range_bins].T * self.antenna_taper[None, :]
+        angle_spectrum = np.abs(snapshots @ np.conj(self.steering_vectors).T) ** 2   # (D, A)
+        azimuths = np.radians(self.angle_grid_deg[np.argmax(angle_spectrum, axis=1)])
+        detections = []
+        for range_m, velocity, azimuth, power in zip(ranges_m, velocities_mps, azimuths,
+                                                     range_doppler_power[range_bins, doppler_bins]):
+            detections.append(Detection(
+                range_m=float(range_m), velocity_mps=float(velocity),
+                azimuth_deg=float(np.degrees(azimuth)),
+                x_m=float(range_m * np.sin(azimuth)), y_m=float(range_m * np.cos(azimuth)),
+                power_db=float(10 * np.log10(power + _TINY))))
+        return detections
+
+    def ground_truth(self, time_s: float, detections=()):
+        """True geometry and predicted SNR of every target, and whether CFAR found it."""
+        radar = self.params
+        step_s = 1e-3
+        truths = []
+        for target in self.targets:
+            position, _, _ = target.body_state(np.array([time_s, time_s + step_s]))
+            range_m, azimuth, elevation, _ = _look_angles(position)
+            radial_velocity = (range_m[1] - range_m[0]) / step_s
+            range_m, azimuth, elevation = range_m[0], azimuth[0], elevation[0]
+            snr = radar.snr_per_sample(range_m, target.total_rcs_m2(),
+                                       radar.beam_gain(azimuth, elevation))
+            snr_db = 10 * np.log10(snr * radar.processing_gain + _TINY)
+            if range_m >= radar.max_range_m:
+                snr_db = -np.inf
+            detected = False
+            velocity_span = 2 * radar.max_velocity_mps
+            range_tolerance = 2.5 * radar.range_resolution_m + (5.0 if target.kind == "flock" else 0.0)
+            for detection in detections:
+                # compare speeds modulo the Doppler span (aliasing)
+                speed_error = ((detection.velocity_mps - radial_velocity + velocity_span / 2)
+                               % velocity_span - velocity_span / 2)
+                if (abs(detection.range_m - range_m) <= range_tolerance
+                        and abs(speed_error) <= 2.5 * radar.velocity_resolution_mps):
+                    detected = True
+                    break
+            truths.append(TargetTruth(
+                name=target.name, x_m=float(position[0, 0]), y_m=float(position[0, 1]),
+                z_m=float(position[0, 2]), range_m=float(range_m),
+                radial_velocity_mps=float(radial_velocity),
+                azimuth_deg=float(np.degrees(azimuth)), elevation_deg=float(np.degrees(elevation)),
+                snr_db=float(snr_db), detected=detected))
+        return truths
