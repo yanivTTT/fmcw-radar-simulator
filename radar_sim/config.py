@@ -71,6 +71,18 @@ class RadarParams:
     rain_rate_mm_per_h: float = 0.0        # rain between radar and target (0 = dry)
     radar_height_m: float = 1.0            # radar above the ground (targets' altitude is above ground)
     beam_tilt_deg: float = 0.0             # beam pointing above the horizon (+ = up)
+    # ---- hardware imperfections of a typical low-cost chip (see hardware.py)
+    hardware_impairments: bool = True
+    phase_noise_dbc_hz_at_1mhz: float = -95.0
+    phase_noise_floor_dbc_hz: float = -145.0
+    if_highpass_hz: float = 175e3
+    if_highpass_order: int = 2
+    tx_rx_isolation_db: float = 40.0
+    dc_offset_db: float = 20.0             # above the thermal noise of one sample
+    iq_gain_imbalance_db: float = 0.3
+    iq_phase_imbalance_deg: float = 2.0
+    adc_bits: int = 12
+    adc_noise_lsb: float = 2.0             # thermal noise rms, in ADC steps
 
     # ---- derived quantities -------------------------------------------------
     @property

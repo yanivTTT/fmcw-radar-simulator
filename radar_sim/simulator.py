@@ -23,7 +23,8 @@ from dataclasses import dataclass, field
 
 import numpy as np
 
-from .config import RadarParams
+from .config import SPEED_OF_LIGHT, RadarParams
+from . import hardware
 from .detection import threshold_for_pfa
 from .environment import GROUND_TYPES, VegetationModel, distributed_clutter, multipath_paths
 from .targets import Target
@@ -31,6 +32,7 @@ from .targets import Target
 _TINY = 1e-12                  # keeps log10 away from zero
 KERNEL_HALF_WIDTH_BINS = 12    # range bins kept each side of a target (Hann sidelobes < -70 dB)
 GATE_MARGIN_M = 30.0           # targets whose body is farther than this outside the gate are skipped
+MAX_PHASE_NOISE_SKIRTS = 24   # strongest echoes that get a phase-noise skirt
 NEGLIGIBLE_ENERGY = 1e-3      # frame energy (noise floor = 1) below which a scatterer is skipped
 
 
@@ -219,6 +221,7 @@ class RadarSimulator:
         self.vegetation_enabled = True            # bushes and trees moving in the wind
         self.wind_speed_mps = 5.0
         self.vegetation_count = 150
+        self.dc_removal_enabled = True            # subtract each chirp's mean (standard step)
         self._environment_cache = (None, None)
         self.cfar_enabled = True
         self.cfar_false_alarm_rate = 1e-6         # chance that noise alone crosses the threshold
@@ -416,6 +419,9 @@ class RadarSimulator:
         mid_range = ranges[:, :, mid]
         amplitude = np.sqrt(radar.snr_per_sample(
             mid_range, np.broadcast_to(rcs_m2, mid_range.shape), beam))
+        # IF high-pass filter acts on the beat frequency f_b = R / dR / T_chirp
+        amplitude = amplitude * hardware.if_filter_gain(
+            mid_range / radar.range_resolution_m / radar.chirp_duration_s, radar)
         keep = (np.abs(weights).max(axis=2) > 0.0).ravel()
         return EchoPaths(
             range_m=ranges.reshape(num_paths * num_scatterers, num_times)[keep],
@@ -439,32 +445,94 @@ class RadarSimulator:
                                            radar.samples_per_chirp)
         range_cube = np.zeros((num_rx, num_chirps, num_samples), dtype=np.complex64)
         if_samples = np.zeros(num_samples, dtype=complex)
+        strong_echoes = []                   # echo paths that may need a phase-noise skirt
         if rcs_m2.size:
-            target_spectra, target_if = self._synthesize_range_spectra(positions_m, rcs_m2,
-                                                                       factors)
+            target_paths = self._echo_paths(positions_m, rcs_m2, factors)
+            target_spectra, target_if = self._synthesize_paths(target_paths, num_chirps)
             range_cube += target_spectra
             if_samples += target_if
+            strong_echoes.append(target_paths)
         if self.clutter_enabled:
             # static returns are identical on every chirp: synthesise once, broadcast
             static_positions, static_rcs, _ = self._environment()
             if self._clutter_cache is None:
-                clutter_positions = self.to_radar_frame(static_positions)[:, None, :]
-                self._clutter_cache = self._synthesize_range_spectra(clutter_positions,
-                                                                     static_rcs)
+                clutter_paths = self._echo_paths(
+                    self.to_radar_frame(static_positions)[:, None, :], static_rcs)
+                self._clutter_cache = (*self._synthesize_paths(clutter_paths, 1), clutter_paths)
             range_cube += self._clutter_cache[0]
             if_samples += self._clutter_cache[1]
+            strong_echoes.append(self._clutter_cache[2])
             vegetation = self._vegetation_spectra(chirp_start_times_s)
             if vegetation is not None:
                 range_cube += vegetation[0]
                 if_samples += vegetation[1]
-        if self.noise_enabled:
+        if self.noise_enabled and not radar.hardware_impairments:
             # unit-power white noise per ADC sample -> variance sum(w^2) per range bin
+            # (with the hardware model on, the noise is added in time, before the ADC)
             noise = self.random.standard_normal(2 * num_rx * num_chirps * num_samples,
                                                 dtype=np.float32)
             noise *= np.float32(np.sqrt(0.5 * self.noise_power_range_fft))
             range_cube += noise.view(np.complex64).reshape(num_rx, num_chirps, num_samples)
+        if self.noise_enabled:
             if_samples += (self.random.standard_normal(num_samples)
                            + 1j * self.random.standard_normal(num_samples)) * np.sqrt(0.5)
+        if radar.hardware_impairments:
+            range_cube, if_samples = self._apply_hardware(range_cube, if_samples, strong_echoes)
+        return range_cube, if_samples
+
+    def _apply_hardware(self, range_cube, if_samples, strong_echoes):
+        """Leakage, DC offset, phase-noise skirts, I/Q imbalance and the ADC."""
+        radar = self.params
+        num_rx, num_chirps, num_samples = range_cube.shape
+        sample_index = np.arange(num_samples)
+        # Tx -> Rx leakage (through the IF filter) and DC offset: same on every chirp
+        leak, leak_hz = hardware.leakage_amplitude(radar)
+        leak *= float(hardware.if_filter_gain(leak_hz, radar))
+        leak_bin = leak_hz * radar.chirp_duration_s
+        dc = hardware.dc_offset_amplitude(radar)
+        dc_phase = np.exp(1j * 2 * np.pi * np.random.default_rng(99).uniform(size=num_rx))
+        def wrapped(offset):            # bin offsets within +/- N/2 (the kernel is not periodic)
+            return np.mod(offset + num_samples / 2, num_samples) - num_samples / 2
+        lines = (leak * _hann_window_dft(wrapped(leak_bin - sample_index), num_samples)[None, :]
+                 + dc * dc_phase[:, None] * _hann_window_dft(wrapped(0.0 - sample_index),
+                                                             num_samples)[None, :])
+        range_cube += lines[:, None, :].astype(np.complex64)
+        if_samples = if_samples + leak * np.exp(2j * np.pi * leak_bin * sample_index
+                                                / num_samples) + dc * dc_phase[0]
+        # phase-noise skirts of the strongest echoes (leakage included)
+        candidates = [(leak, 2 * hardware.LEAKAGE_RANGE_M / SPEED_OF_LIGHT, leak_bin, 0.0)]
+        for paths in strong_echoes:
+            if paths.size:
+                mid = paths.range_m.shape[1] // 2
+                peak = paths.amplitude * np.abs(paths.phasor[:, mid])
+                ranges = paths.range_m[:, mid]
+                for index in np.argsort(peak)[::-1][:MAX_PHASE_NOISE_SKIRTS]:
+                    candidates.append((peak[index], 2 * ranges[index] / SPEED_OF_LIGHT,
+                                       ranges[index] / radar.range_resolution_m,
+                                       paths.direction_cosine[index]))
+        candidates = np.array(candidates)
+        skirt_power = hardware.phase_noise_skirt_power(
+            candidates[:, :1], candidates[:, 1:2], candidates[:, 2:3], radar)   # (C, N)
+        worth_it = np.nonzero(skirt_power.max(axis=1) > 0.1)[0]
+        worth_it = worth_it[np.argsort(skirt_power[worth_it].max(axis=1))[::-1]]
+        skirts = np.zeros_like(range_cube)
+        for index in worth_it[:MAX_PHASE_NOISE_SKIRTS]:
+            peak, delay, beat_bin, direction_cosine = candidates[index]
+            skirt = hardware.phase_noise_skirt(peak, delay, beat_bin, radar, self.random,
+                                               num_chirps)                       # (M, N)
+            antenna = np.exp(1j * np.pi * direction_cosine * self.rx_channel_index)
+            skirts += (antenna[:, None, None] * skirt[None]).astype(np.complex64)
+        # I/Q imbalance, then thermal noise + ADC in time. The skirts are noise-like and far
+        # below full scale, so they are added after the ADC (spectral noise cannot go
+        # through the time-domain round trip).
+        range_cube = hardware.apply_iq_imbalance(range_cube, radar)
+        range_cube = hardware.adc_round_trip(
+            range_cube, self.range_window, radar, remove_dc=self.dc_removal_enabled,
+            noise_rng=self.random if self.noise_enabled else None) + skirts
+        alpha, beta = hardware.iq_coefficients(radar)
+        if_samples = hardware.quantise(alpha * if_samples + beta * np.conj(if_samples), radar)
+        if self.dc_removal_enabled:
+            if_samples = if_samples - if_samples.mean()
         return range_cube, if_samples
 
     def _synthesize_range_spectra(self, positions_m, rcs_m2, factors=None):

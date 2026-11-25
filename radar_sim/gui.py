@@ -40,10 +40,15 @@ ENGINEERING_FIELDS = [
     ("system_loss_db", "System losses", "dB", 1.0, 0.0, 30.0, 0.5, 1),
     ("azimuth_beamwidth_deg", "Beamwidth, horizontal", "°", 1.0, 5.0, 180.0, 5.0, 0),
     ("elevation_beamwidth_deg", "Beamwidth, vertical", "°", 1.0, 5.0, 180.0, 5.0, 0),
+    ("phase_noise_dbc_hz_at_1mhz", "Phase noise at 1 MHz", "dBc/Hz", 1.0, -140.0, -60.0, 1.0, 0),
+    ("tx_rx_isolation_db", "Tx→Rx isolation", "dB", 1.0, 0.0, 100.0, 1.0, 0),
+    ("if_highpass_hz", "IF high-pass corner", "kHz", 1e3, 0.0, 5000.0, 10.0, 0),
+    ("adc_noise_lsb", "Thermal noise in ADC steps", "LSB", 1.0, 0.1, 100.0, 0.5, 1),
 ]
 ENGINEERING_CHOICES = [
     ("samples_per_chirp", "ADC samples / chirp", [64, 128, 256, 512, 1024]),
     ("chirps_per_frame", "Chirps / frame", [16, 32, 64, 128, 256, 512]),
+    ("adc_bits", "ADC bits", [8, 10, 12, 14, 16]),
 ]
 
 # Datasheet tab (what a shop lists): (RadarSpec attribute, label, min, max, step, decimals, suffix)
@@ -494,6 +499,20 @@ class RadarWindow(QtWidgets.QMainWindow):
         self.frame_gaps_checkbox.setChecked(self.simulator.frame_gaps_enabled)
         self.frame_gaps_checkbox.toggled.connect(self._on_frame_gaps_toggled)
         layout.addWidget(self.frame_gaps_checkbox, row, 0, 1, 3)
+        self.hardware_checkbox = QtWidgets.QCheckBox("Radar hardware flaws (low-cost chip)")
+        self.hardware_checkbox.setToolTip(
+            "IF high-pass filter, Tx→Rx leakage, DC offset, I/Q imbalance, oscillator "
+            "phase noise and ADC quantisation/clipping. Untick for an ideal receiver.")
+        self.hardware_checkbox.setChecked(True)
+        self.hardware_checkbox.toggled.connect(self._on_environment_changed)
+        row += 1
+        layout.addWidget(self.hardware_checkbox, row, 0, 1, 3)
+        self.dc_removal_checkbox = QtWidgets.QCheckBox("DC removal (subtract each chirp's mean)")
+        self.dc_removal_checkbox.setChecked(self.simulator.dc_removal_enabled)
+        self.dc_removal_checkbox.toggled.connect(
+            lambda checked: setattr(self.simulator, "dc_removal_enabled", checked))
+        layout.addWidget(self.dc_removal_checkbox, row + 1, 0, 1, 3)
+        row += 2
         self.absorption_checkbox = QtWidgets.QCheckBox("Air absorption (oxygen, water vapour)")
         self.absorption_checkbox.setToolTip(
             "Air absorbs radio waves, strongly near 60 GHz (about 15 dB per km each way).")
@@ -573,6 +592,7 @@ class RadarWindow(QtWidgets.QMainWindow):
         """Weather, air, installation and ground are part of the scene, not of the radar."""
         radar.atmospheric_absorption = self.absorption_checkbox.isChecked()
         radar.rain_rate_mm_per_h = float(self.rain_spin.value())
+        radar.hardware_impairments = self.hardware_checkbox.isChecked()
         if hasattr(self, "radar_height_spin"):
             radar.radar_height_m = float(self.radar_height_spin.value())
             radar.beam_tilt_deg = float(self.beam_tilt_spin.value())
