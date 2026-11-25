@@ -10,6 +10,42 @@ BOLTZMANN_CONSTANT = 1.380649e-23     # [J/K]
 REFERENCE_TEMPERATURE_K = 290.0       # standard noise temperature T0 [K]
 
 
+# One-way attenuation of clear air at sea level (15 degC, 1013 hPa, 7.5 g/m^3 water
+# vapour), dB/km. Approximate values read from ITU-R P.676 (oxygen + water vapour). Note the
+# water line at 22 GHz and the oxygen peak at 60 GHz (why 60 GHz radars are short-range).
+_GAS_ATTENUATION_DB_PER_KM = np.array([
+    (1, 0.0055), (5, 0.0075), (10, 0.012), (15, 0.025), (20, 0.10), (22.2, 0.19),
+    (24, 0.16), (30, 0.10), (35, 0.11), (40, 0.14), (45, 0.20), (50, 0.45), (52, 0.9),
+    (54, 2.6), (56, 6.5), (58, 11.0), (60, 15.0), (62, 13.0), (64, 6.0), (66, 2.0),
+    (68, 0.9), (70, 0.55), (77, 0.40), (80, 0.37), (90, 0.38), (94, 0.40), (100, 0.45),
+    (110, 0.65), (115, 1.2), (118.75, 2.5), (122, 1.2), (130, 0.8), (140, 0.85),
+    (150, 0.95)])
+# Rain: attenuation = k * R^alpha dB/km (R in mm/h), coefficients from ITU-R P.838-3
+# (horizontal polarisation).
+_RAIN_COEFFICIENTS = np.array([
+    (1, 0.0000259, 0.9691), (4, 0.0001071, 1.6009), (6, 0.0007056, 1.5900),
+    (8, 0.004115, 1.3905), (10, 0.01217, 1.2571), (12, 0.02386, 1.1825),
+    (15, 0.04481, 1.1233), (20, 0.09164, 1.0568), (25, 0.1571, 0.9991),
+    (30, 0.2403, 0.9485), (35, 0.3374, 0.9047), (40, 0.4431, 0.8673), (50, 0.6600, 0.8084),
+    (60, 0.8606, 0.7656), (70, 1.0315, 0.7345), (80, 1.1704, 0.7115), (90, 1.2807, 0.6944),
+    (100, 1.3671, 0.6815), (120, 1.4866, 0.6640), (150, 1.5823, 0.6494)])
+
+
+def atmospheric_attenuation_db_per_km(freq_hz: float, rain_mm_per_h: float = 0.0) -> float:
+    """One-way attenuation of the air (and rain) at this frequency, dB/km."""
+    freq_ghz = float(np.clip(freq_hz / 1e9, 1.0, 150.0))
+    gas = np.exp(np.interp(freq_ghz, _GAS_ATTENUATION_DB_PER_KM[:, 0],
+                           np.log(_GAS_ATTENUATION_DB_PER_KM[:, 1])))
+    rain = 0.0
+    if rain_mm_per_h > 0.0:
+        log_freq = np.log(freq_ghz)
+        k = np.exp(np.interp(log_freq, np.log(_RAIN_COEFFICIENTS[:, 0]),
+                             np.log(_RAIN_COEFFICIENTS[:, 1])))
+        alpha = np.interp(log_freq, np.log(_RAIN_COEFFICIENTS[:, 0]), _RAIN_COEFFICIENTS[:, 2])
+        rain = k * rain_mm_per_h ** alpha
+    return float(gas + rain)
+
+
 @dataclass
 class RadarParams:
     """FMCW radar configuration.
@@ -31,6 +67,8 @@ class RadarParams:
     system_loss_db: float = 3.0            # cables, radome, processing losses
     azimuth_beamwidth_deg: float = 120.0   # 3 dB beam width, horizontal
     elevation_beamwidth_deg: float = 60.0  # 3 dB beam width, vertical
+    atmospheric_absorption: bool = True    # oxygen / water vapour loss (big at 60 GHz)
+    rain_rate_mm_per_h: float = 0.0        # rain between radar and target (0 = dry)
 
     # ---- derived quantities -------------------------------------------------
     @property
@@ -109,6 +147,7 @@ class RadarParams:
         range_m = np.maximum(range_m, 0.5)
         received_power_w = (tx_power_w * antenna_gain ** 2 * self.wavelength_m ** 2 * rcs_m2
                             / ((4 * np.pi) ** 3 * range_m ** 4 * losses))
+        received_power_w = received_power_w * self.propagation_loss(range_m)
         noise_power_w = (BOLTZMANN_CONSTANT * REFERENCE_TEMPERATURE_K
                          * self.adc_sample_rate_hz * noise_figure)
         return received_power_w / noise_power_w
@@ -122,6 +161,20 @@ class RadarParams:
         (~3.5 dB) are not included either.
         """
         return float(self.samples_per_chirp * self.chirps_per_frame)
+
+    @property
+    def attenuation_db_per_km(self) -> float:
+        """One-way air + rain attenuation used by the radar equation (0 when switched off)."""
+        if not self.atmospheric_absorption and self.rain_rate_mm_per_h <= 0.0:
+            return 0.0
+        total = atmospheric_attenuation_db_per_km(self.carrier_freq_hz, self.rain_rate_mm_per_h)
+        if not self.atmospheric_absorption:          # rain only
+            total -= atmospheric_attenuation_db_per_km(self.carrier_freq_hz)
+        return total
+
+    def propagation_loss(self, range_m):
+        """Two-way air + rain loss (linear, <= 1): 10^(-2 * gamma * R / 10)."""
+        return 10 ** (-2.0 * self.attenuation_db_per_km * np.asarray(range_m) / 1000.0 / 10.0)
 
     @property
     def window_loss(self) -> float:

@@ -141,10 +141,23 @@ def detection_range_m(radar: RadarParams, rcs_m2: float,
                       rcs_model: str = REFERENCE_RCS_MODEL) -> float:
     """Boresight range at which a target of this RCS is detected 90 % of the time.
 
-    SNR falls as 1/R^4, so R = R_1m * (SNR_1m / SNR_needed)^(1/4).
+    Without air loss SNR falls as 1/R^4, so R = R_1m * (SNR_1m / SNR_needed)^(1/4). Air
+    and rain loss make it fall faster, so the range is found by bisection, starting
+    from that loss-free answer (always an upper bound).
     """
+    needed = detection_snr_needed(radar, rcs_model)
     snr_at_1m = radar.snr_per_sample(1.0, rcs_m2) * radar.map_snr_gain
-    return float((snr_at_1m / detection_snr_needed(radar, rcs_model)) ** 0.25)
+    upper = float((snr_at_1m / needed) ** 0.25 * radar.propagation_loss(1.0) ** -0.25)
+    if radar.attenuation_db_per_km <= 0.0:
+        return upper
+    low, high = 0.0, upper
+    for _ in range(80):
+        middle = 0.5 * (low + high)
+        if radar.snr_per_sample(middle, rcs_m2) * radar.map_snr_gain >= needed:
+            low = middle
+        else:
+            high = middle
+    return 0.5 * (low + high)
 
 
 def params_to_spec(radar: RadarParams, name="Custom", price_usd=0.0,

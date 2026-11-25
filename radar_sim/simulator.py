@@ -191,6 +191,7 @@ class RadarSimulator:
         self.clutter_enabled = True
         self.mti_enabled = False                  # static clutter removal
         self.fluctuation_enabled = True           # aspect-dependent RCS (Swerling models)
+        self.frame_gaps_enabled = True            # slow time only during chirp bursts (real timing)
         self.cfar_enabled = True
         self.cfar_false_alarm_rate = 1e-6         # chance that noise alone crosses the threshold
         self.spectrogram_gate_mode = "target"     # "target" (follow selected target) or "all"
@@ -217,7 +218,7 @@ class RadarSimulator:
             self.kernel_bin_offsets = np.arange(num_samples) - num_samples // 2
         self.doppler_window = np.hanning(radar.chirps_per_frame).astype(np.float32)
         self.antenna_taper = np.hanning(radar.num_rx_channels + 2)[1:-1]
-        self.stft_window = np.hanning(self.stft_window_chirps)
+        self.stft_window = np.hanning(self.effective_stft_window)
         self.rx_channel_index = np.arange(radar.num_rx_channels)
         # beamforming grid: steering vector a(theta) for every angle, shape (A, K)
         self.angle_grid_deg = np.arange(-90.0, 90.5, 1.0)
@@ -267,11 +268,10 @@ class RadarSimulator:
         Returns (samples, time of the first sample [s]). Fewer samples are returned
         when less history is available.
         """
-        radar = self.params
-        count = min(int(round(duration_s * radar.chirp_repetition_freq_hz)),
-                    self._slow_time_history.size)
+        rate_hz = self.slow_time_sample_rate_hz
+        count = min(int(round(duration_s * rate_hz)), self._slow_time_history.size)
         samples = self._slow_time_history[self._slow_time_history.size - count:].copy()
-        start_s = self._slow_time_history_end_s - count * radar.chirp_duration_s
+        start_s = self._slow_time_history_end_s - count / rate_hz
         return samples, start_s
 
     @property
@@ -282,7 +282,7 @@ class RadarSimulator:
 
     @property
     def spectrogram_velocity_bins_mps(self):
-        window = self.stft_window_chirps
+        window = self.effective_stft_window
         return (np.arange(window) - window // 2) / window * 2.0 * self.params.max_velocity_mps
 
     # ------------------------------------------------------------ scatterers
@@ -405,21 +405,85 @@ class RadarSimulator:
         return spectra, if_samples
 
     # ------------------------------------------------------- slow-time chain
-    def _slow_time_signal(self, end_time_s: float):
-        """Slow-time samples (one per chirp) inside the range gate, from the last sample to end_time_s."""
+    def slow_time_sample_times(self, start_s: float, end_s: float) -> np.ndarray:
+        """Times of the chirps the radar transmits in [start_s, end_s).
+
+        Frame gaps on (real radar): only the chirp bursts at the start of every frame,
+        k * frame_period + m * chirp_duration for m < chirps per frame, and only frames
+        whose whole burst has finished by end_s. Off (ideal): back-to-back chirps.
+        """
         radar = self.params
         chirp_s = radar.chirp_duration_s
-        num_new = int(np.floor((end_time_s - self._next_slow_time_s) / chirp_s))
-        if num_new <= 0:
-            return np.zeros(0, dtype=complex), self._next_slow_time_s
+        if not self.frame_gaps_enabled:
+            count = max(int(np.floor((end_s - start_s) / chirp_s + 1e-9)), 0)
+            return start_s + np.arange(count) * chirp_s
+        frame_s, burst_s = radar.frame_period_s, radar.chirps_per_frame * chirp_s
+        first_frame = int(np.ceil(start_s / frame_s - 1e-9))
+        last_frame = int(np.floor((end_s - burst_s) / frame_s + 1e-9))
+        if last_frame < first_frame:
+            return np.zeros(0)
+        frame_starts = np.arange(first_frame, last_frame + 1) * frame_s
+        return (frame_starts[:, None]
+                + np.arange(radar.chirps_per_frame)[None, :] * chirp_s).ravel()
+
+    @property
+    def effective_stft_window(self) -> int:
+        """STFT length in chirps: with frame gaps it cannot be longer than one burst."""
+        if self.frame_gaps_enabled:
+            return int(min(self.stft_window_chirps, self.params.chirps_per_frame))
+        return int(self.stft_window_chirps)
+
+    @property
+    def effective_stft_hop(self) -> int:
+        """STFT hop in chirps, keeping the chosen overlap when the window is clamped."""
+        ratio = self.stft_hop_chirps / max(self.stft_window_chirps, 1)
+        return max(1, int(round(ratio * self.effective_stft_window)))
+
+    @property
+    def columns_per_frame(self) -> float:
+        """Spectrogram columns produced per frame period."""
+        radar = self.params
+        if self.frame_gaps_enabled:
+            return float((radar.chirps_per_frame - self.effective_stft_window)
+                         // self.effective_stft_hop + 1)
+        return radar.frame_period_s / (self.effective_stft_hop * radar.chirp_duration_s)
+
+    @property
+    def spectrogram_column_spacing_s(self) -> float:
+        """Average time between spectrogram columns (for display)."""
+        return self.params.frame_period_s / self.columns_per_frame
+
+    @property
+    def slow_time_sample_rate_hz(self) -> float:
+        """Average slow-time samples per second (chirps per second actually sent)."""
+        radar = self.params
+        if self.frame_gaps_enabled:
+            return radar.chirps_per_frame / radar.frame_period_s
+        return radar.chirp_repetition_freq_hz
+
+    def _slow_time_signal(self, end_time_s: float):
+        """Slow-time samples (one per chirp) inside the range gate, from the last sample to
+        end_time_s. Returns (samples, their times)."""
+        radar = self.params
+        chirp_s = radar.chirp_duration_s
         max_new = 1 << 14
-        if num_new > max_new:                      # too far behind: skip ahead
-            self._next_slow_time_s += (num_new - max_new) * chirp_s
+        if (end_time_s - self._next_slow_time_s) * self.slow_time_sample_rate_hz > max_new:
+            # too far behind: skip ahead (the kept signal would have a gap)
+            skip_to = end_time_s - max_new / self.slow_time_sample_rate_hz
+            if self.frame_gaps_enabled:
+                skip_to = np.ceil(skip_to / radar.frame_period_s) * radar.frame_period_s
+            self._next_slow_time_s = skip_to
             self._slow_time_buffer = np.zeros(0, dtype=complex)
-            self.clear_slow_time_history()         # the kept signal would have a gap
-            num_new = max_new
-        sample_times_s = self._next_slow_time_s + np.arange(num_new) * chirp_s
-        self._next_slow_time_s = sample_times_s[-1] + chirp_s
+            self.clear_slow_time_history()
+        sample_times_s = self.slow_time_sample_times(self._next_slow_time_s, end_time_s)
+        num_new = sample_times_s.size
+        if num_new == 0:
+            return np.zeros(0, dtype=complex), sample_times_s
+        if self.frame_gaps_enabled:
+            self._next_slow_time_s = (np.floor(sample_times_s[-1] / radar.frame_period_s + 1e-9)
+                                      + 1) * radar.frame_period_s
+        else:
+            self._next_slow_time_s = sample_times_s[-1] + chirp_s
         target_index = self.spectrogram_target_index
         gated = self.spectrogram_gate_mode == "target" and 0 <= target_index < len(self.targets)
         gate_half_width_m = max(self.spectrogram_gate_width_m / 2.0, radar.range_resolution_m)
@@ -471,37 +535,58 @@ class RadarSimulator:
         if self.noise_enabled:
             signal = signal + (self.random.standard_normal(num_new)
                                + 1j * self.random.standard_normal(num_new)) * np.sqrt(0.5)
-        return signal, sample_times_s[0]
+        return signal, sample_times_s
+
+    def _stft_columns(self, segments):
+        """dB spectrum of each slow-time segment (rows), noise floor at 0 dB."""
+        window = segments.shape[1]
+        if self.stft_window.size != window:
+            self.stft_window = np.hanning(window)
+            self.noise_power_stft = float(np.sum(self.stft_window ** 2))
+        if self.mti_enabled:
+            segments = segments - segments.mean(axis=1, keepdims=True)  # zero-Doppler notch
+        spectrum = np.fft.fftshift(np.fft.fft(segments * self.stft_window[None, :], axis=1),
+                                   axes=1)
+        return 10 * np.log10(_power(spectrum) / self.noise_power_stft + _TINY)
 
     def _spectrogram(self, end_time_s: float):
         """STFT of the slow-time signal: returns new columns (dB) and their times."""
         radar = self.params
-        new_samples, first_new_time_s = self._slow_time_signal(end_time_s)
+        chirp_s = radar.chirp_duration_s
+        new_samples, new_times_s = self._slow_time_signal(end_time_s)
+        window, hop = self.effective_stft_window, self.effective_stft_hop
         if new_samples.size:
             # keep the last slow_time_history_s seconds of raw signal for on-demand analysis
-            max_kept = int(self.slow_time_history_s * radar.chirp_repetition_freq_hz)
+            max_kept = int(self.slow_time_history_s * self.slow_time_sample_rate_hz)
             self._slow_time_history = np.concatenate(
                 [self._slow_time_history, new_samples])[-max_kept:]
-            self._slow_time_history_end_s = (first_new_time_s
-                                             + new_samples.size * radar.chirp_duration_s)
-        buffer_start_s = first_new_time_s - self._slow_time_buffer.size * radar.chirp_duration_s
+            self._slow_time_history_end_s = new_times_s[-1] + chirp_s
+
+        if self.frame_gaps_enabled:
+            # a real radar's slow time stops between frames: one STFT per chirp burst
+            if not new_samples.size:
+                return np.zeros((0, window)), np.zeros(0)
+            bursts = new_samples.reshape(-1, radar.chirps_per_frame)        # (frames, M)
+            burst_starts_s = new_times_s[::radar.chirps_per_frame]
+            num_columns = (radar.chirps_per_frame - window) // hop + 1
+            offsets = np.arange(num_columns)[:, None] * hop + np.arange(window)[None, :]
+            segments = bursts[:, offsets].reshape(-1, window)
+            column_times_s = (burst_starts_s[:, None]
+                              + (np.arange(num_columns) * hop + window / 2)[None, :] * chirp_s
+                              ).ravel()
+            return self._stft_columns(segments), column_times_s
+
+        first_new_time_s = new_times_s[0] if new_samples.size else self._next_slow_time_s
+        buffer_start_s = first_new_time_s - self._slow_time_buffer.size * chirp_s
         samples = np.concatenate([self._slow_time_buffer, new_samples])
-        window, hop = self.stft_window_chirps, self.stft_hop_chirps
         if samples.size < window:
             self._slow_time_buffer = samples
             return np.zeros((0, window)), np.zeros(0)
         num_columns = (samples.size - window) // hop + 1
         segment_index = np.arange(num_columns)[:, None] * hop + np.arange(window)[None, :]
-        segments = samples[segment_index]                              # (columns, window)
-        if self.mti_enabled:
-            segments = segments - segments.mean(axis=1, keepdims=True)  # zero-Doppler notch
-        spectrum = np.fft.fftshift(np.fft.fft(segments * self.stft_window[None, :], axis=1),
-                                   axes=1)
-        columns_db = 10 * np.log10(np.abs(spectrum) ** 2 / self.noise_power_stft + _TINY)
-        column_times_s = buffer_start_s + (np.arange(num_columns) * hop + window / 2) \
-            * radar.chirp_duration_s
+        column_times_s = buffer_start_s + (np.arange(num_columns) * hop + window / 2) * chirp_s
         self._slow_time_buffer = samples[num_columns * hop:]            # keep for overlap
-        return columns_db, column_times_s
+        return self._stft_columns(samples[segment_index]), column_times_s
 
     # ------------------------------------------------------------ main step
     def step(self, time_s: float) -> FrameResult:

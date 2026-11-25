@@ -485,6 +485,25 @@ class RadarWindow(QtWidgets.QMainWindow):
                 lambda checked, flag=simulator_flag: setattr(self.simulator, flag, checked))
             layout.addWidget(checkbox, 2 + row, 0, 1, 3)
         row = 2 + len(checkboxes)
+        self.frame_gaps_checkbox = QtWidgets.QCheckBox("Real frame timing in the spectrogram")
+        self.frame_gaps_checkbox.setToolTip(
+            "A real radar sends its chirps in short bursts, one per frame, and is silent in "
+            "between. Untick for an idealised radar that never stops chirping.")
+        self.frame_gaps_checkbox.setChecked(self.simulator.frame_gaps_enabled)
+        self.frame_gaps_checkbox.toggled.connect(self._on_frame_gaps_toggled)
+        layout.addWidget(self.frame_gaps_checkbox, row, 0, 1, 3)
+        self.absorption_checkbox = QtWidgets.QCheckBox("Air absorption (oxygen, water vapour)")
+        self.absorption_checkbox.setToolTip(
+            "Air absorbs radio waves, strongly near 60 GHz (about 15 dB per km each way).")
+        self.absorption_checkbox.setChecked(True)
+        self.absorption_checkbox.toggled.connect(self._on_environment_changed)
+        layout.addWidget(self.absorption_checkbox, row + 1, 0, 1, 3)
+        layout.addWidget(QtWidgets.QLabel("Rain"), row + 2, 0)
+        self.rain_spin = _float_spin(0.0, 0.0, 150.0, 1.0, 1, " mm/h")
+        self.rain_spin.setToolTip("Light rain ~2 mm/h, heavy ~25 mm/h, cloudburst ~100 mm/h")
+        self.rain_spin.valueChanged.connect(self._on_environment_changed)
+        layout.addWidget(self.rain_spin, row + 2, 1, 1, 2)
+        row += 3
         layout.addWidget(QtWidgets.QLabel("False alarms"), row, 0)
         self.false_alarm_combo = QtWidgets.QComboBox()
         for exponent in range(3, 10):
@@ -499,6 +518,21 @@ class RadarWindow(QtWidgets.QMainWindow):
         layout.addWidget(self.cfar_threshold_label, row + 1, 0, 1, 3)
         self._on_false_alarm_rate_changed()
         return box
+
+    def _apply_environment(self, radar):
+        """Weather and air settings are part of the scene, not of the radar."""
+        radar.atmospheric_absorption = self.absorption_checkbox.isChecked()
+        radar.rain_rate_mm_per_h = float(self.rain_spin.value())
+        return radar
+
+    def _on_environment_changed(self):
+        self._on_radar_changed()
+
+    def _on_frame_gaps_toggled(self, checked):
+        self.simulator.frame_gaps_enabled = bool(checked)
+        self.simulator.reset()
+        self._reset_display_buffers()
+        self._configure_plot_axes()
 
     def _on_false_alarm_rate_changed(self):
         self.simulator.cfar_false_alarm_rate = float(self.false_alarm_combo.currentData())
@@ -834,8 +868,14 @@ class RadarWindow(QtWidgets.QMainWindow):
     # ============================================================ buffers/axes
     def _reset_display_buffers(self):
         radar = self.radar
-        window = self.simulator.stft_window_chirps
-        self.spectrogram_column_step_s = self.simulator.stft_hop_chirps * radar.chirp_duration_s
+        window = self.simulator.effective_stft_window
+        self.spectrogram_column_step_s = self.simulator.spectrogram_column_spacing_s
+        if hasattr(self, "stft_window_combo"):
+            label = self.stft_window_combo.parentWidget().layout().labelForField(
+                self.stft_window_combo)
+            if label is not None:
+                label.setText("STFT window" if window == self.simulator.stft_window_chirps
+                              else f"STFT window (one burst: {window})")
         self.spectrogram_columns = int(np.clip(
             self.spectrogram_history_s / self.spectrogram_column_step_s, 10, 3000))
         self.spectrogram_buffer_db = np.full((self.spectrogram_columns, window), EMPTY_PIXEL_DB,
@@ -1163,12 +1203,17 @@ class RadarWindow(QtWidgets.QMainWindow):
                 value = float(widget.value()) * to_si
             setattr(self.radar, attr, value)
         previous = self._read_datasheet_widgets()
-        self._fill_datasheet_widgets(params_to_spec(self.radar, previous.name, previous.price_usd,
+        # a datasheet states clear-weather performance
+        clear_weather = dataclasses.replace(self.radar, atmospheric_absorption=True,
+                                            rain_rate_mm_per_h=0.0)
+        self._fill_datasheet_widgets(params_to_spec(clear_weather, previous.name,
+                                                    previous.price_usd,
                                                     previous.reference_rcs_dbsm))
         self.datasheet_notes_label.setText("")
         self._on_radar_changed()
 
     def _on_radar_changed(self):
+        self._apply_environment(self.radar)
         self.simulator.reconfigure()
         self._on_false_alarm_rate_changed()          # the threshold depends on the channels
         self._reset_display_buffers()
@@ -1271,6 +1316,7 @@ class RadarWindow(QtWidgets.QMainWindow):
             self._compare_results = []
             for spec in self.candidate_specs:
                 candidate_radar, notes = spec_to_params(spec)
+                self._apply_environment(candidate_radar)
                 self._compare_results.append(
                     (spec, candidate_radar, notes,
                      evaluate(candidate_radar, self.targets, duration_s)))
@@ -1412,7 +1458,7 @@ class RadarWindow(QtWidgets.QMainWindow):
             return
         prf_hz = self.radar.chirp_repetition_freq_hz
         slow_time, start_s = self.simulator.recent_slow_time(self.wav2vec2_seconds_spin.value())
-        if slow_time.size < 0.3 * prf_hz:
+        if slow_time.size < 0.3 * self.simulator.slow_time_sample_rate_hz:
             self.status_label.setText(
                 "<span style='color:#ffb347'>Not enough signal for wav2vec2 yet: let the "
                 "simulation run for a moment (the kept signal restarts when the gated target "
@@ -1425,7 +1471,7 @@ class RadarWindow(QtWidgets.QMainWindow):
             self._wav2vec2_source_text = "all ranges"
         if self.simulator.mti_enabled:     # same clutter removal as the live spectrogram
             slow_time = wav2vec2_analysis.remove_static_returns(
-                slow_time, self.simulator.stft_window_chirps)
+                slow_time, self.simulator.effective_stft_window)
             self._wav2vec2_source_text += ", static clutter removed"
         self.wav2vec2_button.setEnabled(False)
         self.wav2vec2_button.setText("Running wav2vec2…")

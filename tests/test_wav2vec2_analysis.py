@@ -27,16 +27,22 @@ def test_static_return_removal_kills_zero_doppler_only():
     assert np.abs(cleaned - reference).max() < 0.05
 
 
-def test_simulator_keeps_recent_slow_time():
+@pytest.mark.parametrize("frame_gaps", [False, True])
+def test_simulator_keeps_recent_slow_time(frame_gaps):
     target = Target(kind="point", motion="linear", start_y_m=30, speed_mps=5, heading_deg=0)
     simulator = RadarSimulator(RadarParams(), [target], seed=0)
+    simulator.frame_gaps_enabled = frame_gaps
     simulator.slow_time_history_s = 1.0
     for frame in range(1, 30):                                  # 1.45 s of simulation
         simulator.step(frame * 0.05)
-    prf = simulator.params.chirp_repetition_freq_hz
+    rate = simulator.slow_time_sample_rate_hz
     samples, start_s = simulator.recent_slow_time(5.0)          # ask for more than kept
-    assert samples.size == int(1.0 * prf)                       # capped at the history length
-    assert abs(start_s + samples.size / prf - 29 * 0.05) < 0.01  # ends at the last frame time
+    assert samples.size == int(1.0 * rate)                      # capped at the history length
+    radar = simulator.params
+    # ends at the last frame time (ideal) or at the end of the last finished chirp burst
+    expected_end_s = (29 * 0.05 if not frame_gaps
+                      else 28 * 0.05 + radar.chirps_per_frame * radar.chirp_duration_s)
+    assert abs(start_s + samples.size / rate - expected_end_s) < 0.01
     simulator.clear_slow_time_history()
     assert simulator.recent_slow_time(1.0)[0].size == 0
 
