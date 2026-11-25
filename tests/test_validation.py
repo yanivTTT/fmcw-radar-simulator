@@ -1,0 +1,58 @@
+"""Comparing the simulator with real recordings (Ancortek .dat format, micro-Doppler metrics)."""
+import numpy as np
+
+from radar_sim import RadarParams, RadarSimulator, Target
+from radar_sim.validation import (load_ancortek_dat, micro_doppler, range_matrix,
+                                  signature_metrics, simulate_range_matrix)
+
+
+def _write_dat(path, beat, carrier=5.8e9, chirp=1e-3, samples=128, bandwidth=4e8):
+    header = [carrier, chirp, samples, bandwidth]
+    with open(path, "w") as handle:
+        for value in header:
+            handle.write(f"{value}\n")
+        for value in beat.ravel():
+            handle.write(f"{value.real:.6g}{value.imag:+.6g}i\n")
+
+
+def test_load_ancortek_dat_reads_header_and_chirps(tmp_path):
+    rng = np.random.default_rng(0)
+    beat = rng.standard_normal((10, 128)) + 1j * rng.standard_normal((10, 128))
+    path = tmp_path / "1P36A01R1.dat"
+    _write_dat(path, beat)
+    header, loaded = load_ancortek_dat(path)
+    assert header == {"carrier_freq_hz": 5.8e9, "chirp_duration_s": 1e-3,
+                      "samples_per_chirp": 128, "bandwidth_hz": 4e8}
+    assert loaded.shape == (10, 128)
+    assert np.allclose(loaded, beat, rtol=1e-5, atol=1e-5)
+
+
+def test_range_matrix_puts_a_tone_in_the_right_bin():
+    tone = np.exp(2j * np.pi * 7 * np.arange(128) / 128)
+    spectra = range_matrix(np.tile(tone, (4, 1)))
+    assert spectra.shape == (4, 128)
+    assert np.all(np.argmax(np.abs(spectra), axis=1) == 7)
+
+
+def _ancortek_like_radar():
+    return RadarParams(carrier_freq_hz=5.8e9, bandwidth_hz=4e8, chirp_duration_s=1e-3,
+                       samples_per_chirp=128, chirps_per_frame=128, num_rx_channels=1,
+                       frame_period_s=0.128, tx_power_dbm=18.0, antenna_gain_dbi=17.0,
+                       azimuth_beamwidth_deg=30.0, elevation_beamwidth_deg=30.0)
+
+
+def test_simulated_walker_metrics_are_physical():
+    radar = _ancortek_like_radar()
+    walker = Target(name="Walker", kind="pedestrian", motion="back_and_forth", start_x_m=0.0,
+                    start_y_m=1.5, speed_mps=1.2, heading_deg=0.0, rcs_dbsm=-1.0,
+                    patrol_length_m=3.5)
+    simulator = RadarSimulator(radar, [walker], seed=0)
+    simulator.clutter_enabled = False
+    matrix = simulate_range_matrix(simulator, duration_s=8.0)
+    assert matrix.shape == (8000, 128)
+    spectrogram_db, velocities, times = micro_doppler(matrix, radar, range_bins=(2, 20))
+    metrics = signature_metrics(spectrogram_db, velocities, times)
+    assert abs(metrics["torso_speed_mps"] - 1.2) < 0.35
+    assert 1.5 < metrics["envelope_speed_mps"] / metrics["torso_speed_mps"] < 4.5
+    # stride cycle = speed / 1.4 Hz in the model; each foot gives a peak -> step rate x2
+    assert abs(metrics["step_rate_hz"] - 2 * 1.2 / 1.4) < 0.35
