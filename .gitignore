@@ -9,3 +9,6 @@ __pycache__/
 
 # IDE settings (machine-specific)
 .idea/
+
+# Downloaded recordings for validation (large, third-party)
+data/
