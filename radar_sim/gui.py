@@ -16,7 +16,7 @@ from .environment import GROUND_TYPES, POLARISATIONS
 from .datasheet import (DETECTION_PD, EXAMPLE_SPECS, FALSE_ALARM_RATE, GOOD, MARGINAL, NA,
                         POOR, RadarSpec, detection_range_m, evaluate, params_to_spec, spec_to_params)
 from .simulator import RadarSimulator
-from .targets import (KIND_LABELS, KINDS, MOTION_LABELS, MOTIONS, RCS_MODEL_LABELS, RCS_MODELS,
+from .targets import (KIND_LABELS, KINDS, LIBRARY, MOTION_LABELS, MOTIONS, RCS_MODEL_LABELS, RCS_MODELS,
                       SCENARIOS, TARGET_COLORS, Target, default_scenario, make_preset,
                       make_scenario)
 
@@ -65,7 +65,7 @@ DATASHEET_FIELDS = [
     ("update_rate_hz", "Update rate", 0.5, 100.0, 1.0, 1, " Hz"),
 ]
 
-KIND_SYMBOL = {"point": "o", "car": "s", "pedestrian": "t", "drone": "star",
+KIND_SYMBOL = {"point": "o", "car": "s", "truck": "s", "cyclist": "t1", "pedestrian": "t", "drone": "star",
                "fixed_wing": "arrow_up", "helicopter": "h", "bird": "d", "flock": "t3",
                "turbine": "+"}
 # per kind: labels of the (rotation_rate_hz, blade_length_m) fields
@@ -91,6 +91,7 @@ TARGET_FIELDS = [
     ("rotation_rate_hz", "Rotation rate", 0.0, 500.0, 0.5, 2, " Hz"),
     ("blade_length_m", "Blade length", 0.01, 100.0, 0.01, 2, " m"),
     ("flapping_fraction", "Time spent flapping", 0.05, 1.0, 0.05, 2, ""),
+    ("rotor_count", "Rotors", 1.0, 8.0, 1.0, 0, ""),
 ]
 # changing any of these restarts the target's motion from its start point
 MOTION_FIELDS = ("start_x_m", "start_y_m", "altitude_m", "speed_mps", "heading_deg",
@@ -716,6 +717,10 @@ class RadarWindow(QtWidgets.QMainWindow):
         add_menu = QtWidgets.QMenu(add_button)
         for kind in KINDS:
             add_menu.addAction(KIND_LABELS[kind], lambda kind=kind: self._add_target(kind))
+        add_menu.addSeparator()
+        library_menu = add_menu.addMenu("Real-world objects")
+        for label in LIBRARY:
+            library_menu.addAction(label, lambda label=label: self._add_library_object(label))
         add_button.setMenu(add_menu)
         duplicate_button = QtWidgets.QPushButton("Duplicate")
         duplicate_button.clicked.connect(self._duplicate_target)
@@ -1108,6 +1113,7 @@ class RadarWindow(QtWidgets.QMainWindow):
             "rotation_rate_hz": has_rotor,
             "blade_length_m": has_rotor,
             "flapping_fraction": target.kind in ("bird", "flock"),
+            "rotor_count": target.kind == "drone",
         }
         for attr, spin in self.target_spins.items():
             self.target_form.setRowVisible(spin, row_visible.get(attr, True))
@@ -1159,6 +1165,12 @@ class RadarWindow(QtWidgets.QMainWindow):
         self._on_targets_changed()
         if not self.playing:
             self._advance(0.0)
+
+    def _add_library_object(self, label):
+        target = LIBRARY[label](len(self.targets))
+        target.motion_start_time_s = self.sim_time_s
+        self.targets.append(target)
+        self._populate_target_list(select=len(self.targets) - 1)
 
     def _add_target(self, kind):
         target = make_preset(kind, len(self.targets))

@@ -16,13 +16,15 @@ from dataclasses import dataclass, field, replace
 
 import numpy as np
 
-KINDS = ["point", "car", "pedestrian", "drone", "fixed_wing", "helicopter", "bird", "flock",
-         "turbine"]
+KINDS = ["point", "car", "truck", "cyclist", "pedestrian", "drone", "fixed_wing", "helicopter",
+         "bird", "flock", "turbine"]
 MOTIONS = ["static", "linear", "back_and_forth", "circular"]
 
 KIND_LABELS = {
     "point": "Point reflector",
     "car": "Car (rotating wheels)",
+    "truck": "Truck / bus (12 m)",
+    "cyclist": "Cyclist (wheels + pedalling)",
     "pedestrian": "Pedestrian (swinging limbs)",
     "drone": "Quadcopter drone (rotor blades)",
     "fixed_wing": "Fixed-wing drone (propeller)",
@@ -55,14 +57,16 @@ RCS_MODELS = ["auto", "swerling0", "swerling1", "swerling3"]
 RCS_MODEL_LABELS = {"auto": "Typical for the type", "swerling0": "Steady (Swerling 0)",
                     "swerling1": "Many parts (Swerling 1)",
                     "swerling3": "One big part + many small (Swerling 3)"}
-DEFAULT_RCS_MODEL = {"point": "swerling0", "car": "swerling3", "turbine": "swerling3"}
-TARGET_SIZE_M = {"point": 0.1, "car": 4.5, "pedestrian": 0.6, "drone": 0.4, "fixed_wing": 2.0,
+DEFAULT_RCS_MODEL = {"point": "swerling0", "car": "swerling3", "truck": "swerling3",
+                     "turbine": "swerling3"}
+TARGET_SIZE_M = {"point": 0.1, "car": 4.5, "truck": 12.0, "cyclist": 1.8, "pedestrian": 0.6, "drone": 0.4, "fixed_wing": 2.0,
                  "helicopter": 10.0, "bird": 0.3, "flock": 0.3, "turbine": 3.0}
 # small attitude wobble of the platform (wind, gait, suspension), degrees
 ASPECT_WOBBLE_DEG = {"drone": 2.0, "bird": 4.0, "flock": 4.0, "pedestrian": 2.0,
-                     "fixed_wing": 1.5, "helicopter": 1.0, "car": 0.2}
+                     "fixed_wing": 1.5, "helicopter": 1.0, "car": 0.2, "truck": 0.2,
+                     "cyclist": 1.0}
 WOBBLE_TONES_HZ = (0.4, 1.1)
-GROUND_VEHICLES = ("car",)
+GROUND_VEHICLES = ("car", "truck")
 
 TARGET_COLORS = [
     (255, 196, 0), (0, 200, 255), (255, 90, 160), (120, 230, 90),
@@ -200,6 +204,7 @@ class Target:
     flapping_fraction: float = 1.0  # birds: share of each cycle spent flapping (rest = gliding)
     rotor_speed_jitter: float = -1.0  # rotor speed wander (fraction); -1 = default for the kind
     rcs_model: str = "auto"         # RCS fluctuation: one of RCS_MODELS
+    rotor_count: int = 4            # drones: number of rotors (4 quad, 6 hexa, 8 octo)
     color: tuple = field(default=(255, 196, 0))
     motion_start_time_s: float = 0.0  # simulation time at which the motion starts from the start point
 
@@ -323,6 +328,12 @@ class Target:
                               across0 + side * radius * np.cos(wing_angle),
                               up0 + radius * np.sin(wing_angle), share_per_point, group)
 
+        def rim_points(along, across, wheel_radius, rcs_share, phase=0.0):
+            """A point on a rolling wheel's rim: its forward speed goes from 0 to 2v."""
+            wheel_angle = speed * t / wheel_radius + phase
+            add_point(along + wheel_radius * np.sin(wheel_angle), across,
+                      wheel_radius + wheel_radius * np.cos(wheel_angle), rcs_share)
+
         kind = self.kind
         if kind == "point":
             add_point(0.0, 0.0, 0.0, 1.0)
@@ -331,35 +342,60 @@ class Target:
             add_point(2.0, 0.0, 0.5, 0.35)       # front bumper
             add_point(0.0, 0.0, 1.0, 0.30)       # body / cabin
             add_point(-2.0, 0.0, 0.6, 0.33)      # rear
-            wheel_radius = 0.32
-            wheel_angle = speed * t / wheel_radius
             for i, (along, across) in enumerate([(1.3, 0.8), (1.3, -0.8), (-1.3, 0.8),
                                                  (-1.3, -0.8)]):
-                # a point on the rim: its forward speed varies between 0 and 2v
-                add_point(along + wheel_radius * np.sin(wheel_angle + i * 1.3), across,
-                          wheel_radius + wheel_radius * np.cos(wheel_angle + i * 1.3), 0.0025)
+                rim_points(along, across, 0.32, 0.0025, phase=i * 1.3)
+
+        elif kind == "truck":
+            add_point(5.8, 0.0, 1.2, 0.25)       # front / grille
+            add_point(5.0, 0.0, 2.6, 0.12)       # cab
+            add_point(3.5, 0.0, 3.2, 0.12)       # trailer front corner
+            add_point(-6.0, 0.0, 2.0, 0.30)      # rear doors
+            add_point(0.0, 0.0, 0.9, 0.15)       # chassis / side underrun
+            for along in (4.5, -3.5, -4.8):
+                for across in (1.1, -1.1):
+                    rim_points(along, across, 0.5, 0.01, phase=along + across)
+
+        elif kind == "cyclist":
+            add_point(0.0, 0.0, 1.35, 0.35)      # rider's torso
+            add_point(0.15, 0.0, 1.70, 0.08)     # head
+            add_point(0.0, 0.0, 0.65, 0.25)      # frame
+            for along in (0.55, -0.55):
+                for phase in (0.0, np.pi):
+                    rim_points(along, 0.0, 0.34, 0.025, phase=phase + along)
+            cadence_hz = np.clip(speed / 4.0, 0.0, 2.0)          # ~75 rpm at 5 m/s
+            crank = 2 * np.pi * cadence_hz * t
+            for side, phase in ((0.12, 0.0), (-0.12, np.pi)):
+                add_point(0.17 * np.cos(crank + phase), side,
+                          0.30 + 0.17 * np.sin(crank + phase), 0.05)                # foot
+                add_point(0.25 + 0.05 * np.cos(crank + phase), side,
+                          0.75 + 0.10 * np.sin(crank + phase), 0.04)                # knee
 
         elif kind == "pedestrian":
+            # stride (two steps) length grows when running: 1.4 m walking, ~2.2 m at 3.5 m/s
+            stride_length_m = 1.4 + 0.5 * np.maximum(speed - 2.0, 0.0)
             walking = speed > 0.05
-            stride_freq_hz = np.where(walking, np.clip(speed / 1.4, 0.4, 2.5), 0.0)
+            stride_freq_hz = np.where(walking, np.clip(speed / stride_length_m, 0.4, 2.0), 0.0)
             stride_phase = 2 * np.pi * stride_freq_hz * t
+            swing = stride_length_m / 1.4               # limbs swing further on longer strides
             add_point(0.03 * np.sin(2 * stride_phase), 0.0, 1.2, 0.50)              # torso
             add_point(0.02 * np.sin(2 * stride_phase), 0.0, 1.65, 0.12)             # head
-            add_point(0.25 * np.sin(stride_phase + np.pi), -0.20, 1.0, 0.06)       # left arm
-            add_point(0.25 * np.sin(stride_phase), 0.20, 1.0, 0.06)                # right arm
-            add_point(0.18 * np.sin(stride_phase), -0.10, 0.5, 0.05)               # left knee
-            add_point(0.18 * np.sin(stride_phase + np.pi), 0.10, 0.5, 0.05)        # right knee
-            add_point(0.42 * np.sin(stride_phase), -0.10, 0.1, 0.08)               # left foot
-            add_point(0.42 * np.sin(stride_phase + np.pi), 0.10, 0.1, 0.08)        # right foot
+            add_point(0.25 * swing * np.sin(stride_phase + np.pi), -0.20, 1.0, 0.06)  # left arm
+            add_point(0.25 * swing * np.sin(stride_phase), 0.20, 1.0, 0.06)           # right arm
+            add_point(0.18 * swing * np.sin(stride_phase), -0.10, 0.5, 0.05)          # left knee
+            add_point(0.18 * swing * np.sin(stride_phase + np.pi), 0.10, 0.5, 0.05)   # right knee
+            add_point(0.42 * swing * np.sin(stride_phase), -0.10, 0.1, 0.08)          # left foot
+            add_point(0.42 * swing * np.sin(stride_phase + np.pi), 0.10, 0.1, 0.08)   # right foot
 
         elif kind == "drone":
             add_point(0.0, 0.0, 0.0, 0.70)
-            arm_m = 0.25
-            for i, (along, across) in enumerate([(arm_m, arm_m), (arm_m, -arm_m),
-                                                 (-arm_m, -arm_m), (-arm_m, arm_m)]):
-                rotor(along, across, 0.05, blade_m, rate_hz, 2, 0.30 / 4, rotor_index=i,
-                      plane="horizontal", start_angle=i * 0.7,
-                      spin=1.0 if i % 2 == 0 else -1.0)
+            count = max(int(self.rotor_count), 1)
+            hub_distance = np.sqrt(2.0) * max(0.25, 2.2 * blade_m)    # props must not touch
+            for i in range(count):
+                angle = np.pi / 4 + 2 * np.pi * i / count
+                rotor(hub_distance * np.cos(angle), hub_distance * np.sin(angle), 0.05, blade_m,
+                      rate_hz, 2, 0.30 / count, rotor_index=i, plane="horizontal",
+                      start_angle=i * 0.7, spin=1.0 if i % 2 == 0 else -1.0)
 
         elif kind == "fixed_wing":
             add_point(0.6, 0.0, 0.0, 0.35)       # nose / payload
@@ -486,6 +522,14 @@ def make_preset(kind: str, index: int = 0) -> Target:
         return Target(name=f"Car {number}", kind="car", motion="back_and_forth", start_x_m=4.0,
                       start_y_m=150.0, speed_mps=12.0, heading_deg=180.0, rcs_dbsm=12.0,
                       patrol_length_m=130.0, color=color)
+    if kind == "truck":
+        return Target(name=f"Truck {number}", kind="truck", motion="back_and_forth",
+                      start_x_m=-4.0, start_y_m=160.0, speed_mps=14.0, heading_deg=180.0,
+                      rcs_dbsm=25.0, patrol_length_m=140.0, color=color)
+    if kind == "cyclist":
+        return Target(name=f"Cyclist {number}", kind="cyclist", motion="back_and_forth",
+                      start_x_m=6.0, start_y_m=20.0, speed_mps=5.0, heading_deg=10.0,
+                      rcs_dbsm=0.0, patrol_length_m=60.0, color=color)
     if kind == "pedestrian":
         return Target(name=f"Pedestrian {number}", kind="pedestrian", motion="back_and_forth",
                       start_x_m=-8.0, start_y_m=25.0, speed_mps=1.4, heading_deg=30.0,
@@ -524,6 +568,45 @@ def make_preset(kind: str, index: int = 0) -> Target:
                       rcs_dbsm=20.0, rotation_rate_hz=0.5, blade_length_m=12.0, color=color)
     return Target(name=f"Point {number}", kind="point", motion="static", start_x_m=20.0,
                   start_y_m=70.0, speed_mps=0.0, heading_deg=180.0, rcs_dbsm=10.0, color=color)
+
+
+def _variant(kind, name, **changes):
+    """A library entry: the kind's preset with typical real-world values changed."""
+    def build(index: int = 0) -> Target:
+        return make_preset(kind, index).copy(name=f"{name} {index + 1}", **changes)
+    return build
+
+
+# Real-world objects with typical published sizes, speeds, rates and RCS (77 GHz class;
+# objects much larger than the wavelength have nearly band-independent RCS).
+LIBRARY = {
+    "Car": _variant("car", "Car"),
+    "Truck / bus": _variant("truck", "Truck"),
+    "Cyclist": _variant("cyclist", "Cyclist"),
+    "Pedestrian (walking)": _variant("pedestrian", "Pedestrian"),
+    "Person running": _variant("pedestrian", "Runner", speed_mps=3.5, patrol_length_m=40.0,
+                               rcs_dbsm=0.0),
+    "Consumer quadcopter (Mavic class)": _variant(
+        "drone", "Quadcopter", rotation_rate_hz=110.0, blade_length_m=0.12, rcs_dbsm=-12.0),
+    "Large hexacopter (22\" props)": _variant(
+        "drone", "Hexacopter", rotor_count=6, rotation_rate_hz=55.0, blade_length_m=0.27,
+        rcs_dbsm=-3.0, speed_mps=5.0),
+    "Fixed-wing drone": _variant("fixed_wing", "Fixed-wing"),
+    "Helicopter": _variant("helicopter", "Helicopter"),
+    "Pigeon": _variant("bird", "Pigeon", rotation_rate_hz=6.0, blade_length_m=0.33,
+                       rcs_dbsm=-20.0, speed_mps=15.0, flapping_fraction=0.85),
+    "Crow": _variant("bird", "Crow", rotation_rate_hz=4.0, blade_length_m=0.45,
+                     rcs_dbsm=-18.0, speed_mps=12.0, flapping_fraction=0.7),
+    "Seagull": _variant("bird", "Seagull", rotation_rate_hz=3.0, blade_length_m=0.65,
+                        rcs_dbsm=-15.0, speed_mps=10.0, flapping_fraction=0.4),
+    "Flock of starlings": _variant("flock", "Starlings", rotation_rate_hz=12.0,
+                                   blade_length_m=0.19, rcs_dbsm=-27.0, speed_mps=18.0,
+                                   flapping_fraction=0.9),
+    "Wind turbine": _variant("turbine", "Turbine"),
+    # trihedral corner reflector, 10 cm edge: sigma = 4 pi a^4 / (3 lambda^2) = 14 dBsm at 77 GHz
+    "Corner reflector (10 cm)": _variant("point", "Corner reflector", rcs_dbsm=14.4,
+                                         rcs_model="swerling0"),
+}
 
 
 SCENARIOS = {

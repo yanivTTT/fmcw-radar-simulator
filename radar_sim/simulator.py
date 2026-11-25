@@ -579,7 +579,8 @@ class RadarSimulator:
                                   (kernel_bins % num_samples).ravel()), kernel_values.ravel())
         chirp_antenna_coeff = (chirp_phasor[audible, :, None]
                                * antenna_phasor[audible, None, :]).astype(np.complex64)  # (S, M, K)
-        spectra = (kernel_matrix.T @ chirp_antenna_coeff.reshape(audible.size, -1)
+        spectra = (kernel_matrix.T @ chirp_antenna_coeff.reshape(audible.size,
+                                                                 num_chirps * num_rx)
                    ).reshape(num_samples, num_chirps, num_rx)
         spectra = spectra.transpose(2, 1, 0)                                   # -> (K, M, N)
 

@@ -133,3 +133,54 @@ def test_evaluation_flags_speed_aliasing():
                       heading_deg=0)
     evaluation = evaluate(RadarParams(), [fast_car], duration_s=2)[0]   # max speed ~24 m/s
     assert not evaluation.speed_measured_ok and evaluation.verdict != "good"
+
+
+# ------------------------------------------------------------- object library
+from radar_sim.targets import LIBRARY  # noqa: E402
+
+
+@pytest.mark.parametrize("label", list(LIBRARY))
+def test_every_library_object_runs_one_frame(label):
+    target = LIBRARY[label](0)
+    model = target.scatterer_model(np.linspace(0.0, 1.0, 20))
+    assert np.all(np.isfinite(model.positions_m)) and np.all(model.rcs_m2 > 0)
+    simulator = RadarSimulator(RadarParams(samples_per_chirp=128, chirps_per_frame=32,
+                                           num_rx_channels=2), [target], seed=0)
+    frame = simulator.step(0.0)
+    assert np.all(np.isfinite(frame.range_doppler_db))
+
+
+def test_hexacopter_has_six_rotors():
+    hexacopter = LIBRARY["Large hexacopter (22\" props)"](0)
+    assert hexacopter.rotor_count == 6
+    segments = hexacopter.scatterer_model(np.array([0.0])).groups == -1
+    assert segments.sum() == 6 * 2 * 2                     # 6 rotors x 2 blades x 2 segments
+
+
+def test_cyclist_wheels_and_pedalling():
+    cyclist = LIBRARY["Cyclist"](0).copy(heading_deg=0.0, start_y_m=20.0)
+    times = np.arange(0.0, 3.0, 2e-3)
+    positions = cyclist.scatterer_model(times).positions_m
+    along_speed = np.diff(positions[..., 1], axis=1) / 2e-3          # heading 0 = +y
+    v = cyclist.speed_mps
+    assert along_speed.max() > 1.8 * v and along_speed.min() < 0.2 * v    # wheel rims 0..2v
+    foot_height = positions[7, :, 2]          # torso, head, frame, 4 rim points, then a foot
+    spectrum = np.abs(np.fft.rfft(foot_height - foot_height.mean()))
+    cadence_hz = np.fft.rfftfreq(times.size, 2e-3)[np.argmax(spectrum[1:]) + 1]
+    assert 0.8 < cadence_hz < 2.0                            # 50-120 rpm
+
+
+def test_running_person_has_longer_strides():
+    walker = make_preset("pedestrian").copy(speed_mps=1.4)
+    runner = LIBRARY["Person running"](0)
+    def stride_hz(person):
+        times = np.arange(0.0, 6.0, 5e-3)
+        feet = person.copy(motion="linear").scatterer_model(times).positions_m
+        relative = feet[-1, :, :2] - person.copy(motion="linear").body_state(times)[0][:, :2]
+        heading = np.radians(person.heading_deg)
+        swing = relative @ np.array([np.sin(heading), np.cos(heading)])   # along the walk
+        spectrum = np.abs(np.fft.rfft(swing - swing.mean()))
+        return np.fft.rfftfreq(times.size, 5e-3)[np.argmax(spectrum[1:]) + 1]
+    assert runner.speed_mps > 3.0
+    assert 1.2 < stride_hz(runner) < 1.9                     # not speed / 1.4 (= 2.5 Hz)
+    assert abs(stride_hz(walker) - 1.0) < 0.15
