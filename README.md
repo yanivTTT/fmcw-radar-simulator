@@ -34,7 +34,8 @@ The **Radar** box has two tabs.
 
 The simulator converts these into internal FMCW settings: bandwidth, chirp
 duration, samples, chirps and channels. It also calibrates the transmit power so
-the reference target reaches detection SNR at the stated range. If the specs
+the reference target is detected 90 % of the time at the stated range (false-alarm
+rate 10⁻⁶, fluctuating target: the usual industry definition). If the specs
 can't all be met at once, for example a fine speed resolution at a fast update
 rate, an orange note explains the compromise. Use **Load an example radar…** to
 start from a typical product class: a budget 24 GHz motion sensor, a mid-range
@@ -73,12 +74,18 @@ the vertical field of view can miss high targets.
 | Point reflector | none, just bulk Doppler |
 | Car | body, plus wheel-rim points whose speed ranges from 0 to 2v |
 | Pedestrian | torso, head, arms, knees and feet swinging at the gait rate (the classic "walking" pattern) |
-| Quadcopter drone | body plus 4 rotors × 2 blades spinning horizontally: steady, fast blade energy |
+| Quadcopter drone | body plus 4 rotors × 2 blades at ~100 rev/s (0.12 m blades, 75 m/s tips). Each rotor runs at a slightly different, wandering speed |
 | Fixed-wing drone | body and wings, plus a pusher propeller spinning in the vertical plane |
 | Helicopter | 5 m main-rotor blades (very fast tips, strong blade "flashes") plus a tail rotor |
 | Bird | body plus two flapping wings (2–10 Hz) with **flap-and-glide** cycles. The flapping stops while gliding, unlike a drone's rotors |
 | Flock of birds | 5 birds in formation, each with its own flap rate and phase |
 | Wind turbine | tower and nacelle at hub height, 3 long blades turning in the vertical plane |
+
+Rotor blades are straight line segments: they **flash** when they lie across the
+beam, like real blades. Every target's echo also **flickers** as its viewing angle
+changes (Swerling 1 for drones, birds, people and aircraft; Swerling 3 for cars and
+turbines; a point reflector stays steady). Choose this per target with **Echo
+fluctuation**.
 
 Motions are static/hovering, linear, back-and-forth (patrol) and circular (orbit).
 Heading 0° means moving away from the radar, and 90° means moving to the right.
@@ -146,9 +153,20 @@ spectrogram's range gate moves to another target.
 - Amplitudes come from the radar range equation with a Gaussian beam in azimuth
   and elevation. Noise is kT₀·F·Fs. Targets beyond max range are removed, as an IF
   anti-alias filter would do.
+- Air absorption (oxygen and water vapour, ITU-R P.676 values: 15 dB/km at 60 GHz)
+  and optional rain (ITU-R P.838) are applied two-way.
 - Processing: range FFT → optional static clutter removal (MTI) → Doppler FFT →
-  2-D CA-CFAR → per-detection angle estimate.
-- The spectrogram assumes continuous chirping (PRF = 1/T_chirp).
+  2-D CA-CFAR → per-detection angle estimate. The CFAR threshold comes from the
+  false-alarm rate you pick (default 10⁻⁶) and the number of channels averaged.
+- RCS fluctuation is a smooth random function of the viewing angle, decorrelating
+  every λ / (2 × target size). A still target therefore has a steady echo, and a
+  moving or wobbling one flickers.
+- The spectrogram uses real frame timing: only the chirp bursts at the start of each
+  frame, with the STFT inside one burst. Untick **Real frame timing** for an idealised
+  radar that chirps continuously.
+
+Every effect has a switch in the **Simulation** panel, so you can see what each one
+changes. For the math, explained from zero, see `docs/math_for_beginners.md`.
 
 ## Things to try
 
