@@ -12,8 +12,8 @@ from PyQt6 import QtCore, QtGui, QtWidgets
 
 from . import wav2vec2_analysis
 from .config import RadarParams
-from .datasheet import (DETECTION_SNR_DB, EXAMPLE_SPECS, GOOD, MARGINAL, NA, POOR, RadarSpec,
-                        detection_range_m, evaluate, params_to_spec, spec_to_params)
+from .datasheet import (DETECTION_PD, EXAMPLE_SPECS, FALSE_ALARM_RATE, GOOD, MARGINAL, NA,
+                        POOR, RadarSpec, detection_range_m, evaluate, params_to_spec, spec_to_params)
 from .simulator import RadarSimulator
 from .targets import (KIND_LABELS, KINDS, MOTION_LABELS, MOTIONS, RCS_MODEL_LABELS, RCS_MODELS,
                       SCENARIOS, TARGET_COLORS, Target, default_scenario, make_preset,
@@ -484,13 +484,27 @@ class RadarWindow(QtWidgets.QMainWindow):
             checkbox.toggled.connect(
                 lambda checked, flag=simulator_flag: setattr(self.simulator, flag, checked))
             layout.addWidget(checkbox, 2 + row, 0, 1, 3)
-        layout.addWidget(QtWidgets.QLabel("CFAR threshold"), 2 + len(checkboxes), 0)
-        self.cfar_threshold_spin = _float_spin(self.simulator.cfar_threshold_db, 3.0, 40.0, 0.5,
-                                               1, " dB")
-        self.cfar_threshold_spin.valueChanged.connect(
-            lambda value: setattr(self.simulator, "cfar_threshold_db", value))
-        layout.addWidget(self.cfar_threshold_spin, 2 + len(checkboxes), 1, 1, 2)
+        row = 2 + len(checkboxes)
+        layout.addWidget(QtWidgets.QLabel("False alarms"), row, 0)
+        self.false_alarm_combo = QtWidgets.QComboBox()
+        for exponent in range(3, 10):
+            self.false_alarm_combo.addItem(f"1 in 10^{exponent} cells", 10.0 ** -exponent)
+        self.false_alarm_combo.setCurrentIndex(3)                       # 1e-6
+        self.false_alarm_combo.setToolTip(
+            "How often noise alone may trigger a detection. Fewer false alarms means a "
+            "higher threshold, so weak targets are missed more often.")
+        self.false_alarm_combo.currentIndexChanged.connect(self._on_false_alarm_rate_changed)
+        layout.addWidget(self.false_alarm_combo, row, 1, 1, 2)
+        self.cfar_threshold_label = QtWidgets.QLabel()
+        layout.addWidget(self.cfar_threshold_label, row + 1, 0, 1, 3)
+        self._on_false_alarm_rate_changed()
         return box
+
+    def _on_false_alarm_rate_changed(self):
+        self.simulator.cfar_false_alarm_rate = float(self.false_alarm_combo.currentData())
+        self.cfar_threshold_label.setText(
+            f"<i>CFAR threshold: {self.simulator.cfar_threshold_db:.1f} dB above the local "
+            f"noise ({self.radar.num_rx_channels} channels averaged)</i>")
 
     # ---------------------------------------------------------- radar group
     def _build_radar_group(self):
@@ -1156,6 +1170,7 @@ class RadarWindow(QtWidgets.QMainWindow):
 
     def _on_radar_changed(self):
         self.simulator.reconfigure()
+        self._on_false_alarm_rate_changed()          # the threshold depends on the channels
         self._reset_display_buffers()
         self._configure_plot_axes()
         self._update_capabilities_label()
@@ -1190,7 +1205,8 @@ class RadarWindow(QtWidgets.QMainWindow):
             ("Equivalent Tx power", f"{radar.tx_power_dbm:.1f} dBm"),
         ]
         html = ("<b>What this radar can do</b> (detection = boresight, "
-                f"{DETECTION_SNR_DB:g} dB SNR):<table cellspacing=1>"
+                f"detected {DETECTION_PD:.0%} of the time, false-alarm rate {FALSE_ALARM_RATE:.0e}, "
+                f"fluctuating target):<table cellspacing=1>"
                 + "".join(f"<tr><td>{name}:&nbsp;</td><td><b>{value}</b></td></tr>"
                           for name, value in rows) + "</table>")
         for warning in radar.validate():
@@ -1468,7 +1484,7 @@ class RadarWindow(QtWidgets.QMainWindow):
         ranges_m = np.linspace(max(radar.range_resolution_m, 0.5), radar.max_range_m, 400)
         for target in self.targets:
             rcs_m2 = target.total_rcs_m2()
-            snr = radar.snr_per_sample(ranges_m, rcs_m2) * radar.processing_gain
+            snr = radar.snr_per_sample(ranges_m, rcs_m2) * radar.map_snr_gain
             curve = self.snr_budget_plot.plot(
                 ranges_m, 10 * np.log10(snr), pen=pg.mkPen(target.color, width=1.5),
                 name=f"{target.name} ({10 * np.log10(rcs_m2):.0f} dBsm, boresight)")

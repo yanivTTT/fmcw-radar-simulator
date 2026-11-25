@@ -24,6 +24,7 @@ from dataclasses import dataclass, field
 import numpy as np
 
 from .config import RadarParams
+from .detection import threshold_for_pfa
 from .targets import Target
 
 _TINY = 1e-12                  # keeps log10 away from zero
@@ -105,7 +106,7 @@ class TargetTruth:
     radial_velocity_mps: float      # + = moving away
     azimuth_deg: float
     elevation_deg: float
-    snr_db: float                   # predicted SNR after range + Doppler FFT
+    snr_db: float                   # predicted SNR in the range-Doppler map (after windows)
     detected: bool
 
 
@@ -191,7 +192,7 @@ class RadarSimulator:
         self.mti_enabled = False                  # static clutter removal
         self.fluctuation_enabled = True           # aspect-dependent RCS (Swerling models)
         self.cfar_enabled = True
-        self.cfar_threshold_db = 13.0
+        self.cfar_false_alarm_rate = 1e-6         # chance that noise alone crosses the threshold
         self.spectrogram_gate_mode = "target"     # "target" (follow selected target) or "all"
         self.spectrogram_gate_width_m = 4.0
         self.spectrogram_target_index = 0
@@ -272,6 +273,12 @@ class RadarSimulator:
         samples = self._slow_time_history[self._slow_time_history.size - count:].copy()
         start_s = self._slow_time_history_end_s - count * radar.chirp_duration_s
         return samples, start_s
+
+    @property
+    def cfar_threshold_db(self) -> float:
+        """CFAR threshold above the local noise level, set by the false-alarm rate."""
+        return float(10 * np.log10(threshold_for_pfa(self.cfar_false_alarm_rate,
+                                                     self.params.num_rx_channels)))
 
     @property
     def spectrogram_velocity_bins_mps(self):
@@ -578,7 +585,7 @@ class RadarSimulator:
             range_m, azimuth, elevation = range_m[0], azimuth[0], elevation[0]
             snr = radar.snr_per_sample(range_m, target.total_rcs_m2(),
                                        radar.beam_gain(azimuth, elevation))
-            snr_db = 10 * np.log10(snr * radar.processing_gain + _TINY)
+            snr_db = 10 * np.log10(snr * radar.map_snr_gain + _TINY)
             if range_m >= radar.max_range_m:
                 snr_db = -np.inf
             detected = False

@@ -123,6 +123,23 @@ class RadarParams:
         """
         return float(self.samples_per_chirp * self.chirps_per_frame)
 
+    @property
+    def window_loss(self) -> float:
+        """SNR loss of the Hann windows on the range and Doppler FFTs (linear, ~0.44 = -3.5 dB).
+
+        A window lowers the peak more than the noise: loss = (sum w)^2 / (N sum w^2).
+        """
+        def loss(window):
+            return float(np.sum(window) ** 2 / (window.size * np.sum(window ** 2)))
+        n = np.arange(self.samples_per_chirp)
+        range_window = 0.5 - 0.5 * np.cos(2 * np.pi * n / self.samples_per_chirp)
+        return loss(range_window) * loss(np.hanning(self.chirps_per_frame))
+
+    @property
+    def map_snr_gain(self) -> float:
+        """Per-sample SNR -> SNR of a target in the range-Doppler map (per channel)."""
+        return self.processing_gain * self.window_loss
+
     def beam_gain(self, azimuth_rad, elevation_rad=0.0):
         """One-way antenna power pattern relative to boresight (Gaussian main lobe)."""
         az_width = np.radians(max(self.azimuth_beamwidth_deg, 1.0))

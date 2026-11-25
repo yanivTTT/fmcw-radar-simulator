@@ -13,12 +13,15 @@ from dataclasses import dataclass, field, replace
 import numpy as np
 
 from .config import SPEED_OF_LIGHT, RadarParams
+from .detection import probability_of_detection, snr_needed, threshold_for_pfa
 from .targets import Target
 
-# Predicted (pre-window) SNR needed for reliable detection: 13 dB CFAR threshold
-# plus ~3.5 dB Hann window loss. "Detection range" on a datasheet is taken to mean
-# "the range at which the reference target reaches this SNR on boresight".
-DETECTION_SNR_DB = 16.5
+# "Detection range" on a datasheet is taken to mean the usual industry definition: the
+# boresight range at which the reference target is detected 90 % of the time, with a
+# false-alarm rate of 1e-6 per cell, for a fluctuating (Swerling 1) target.
+DETECTION_PD = 0.9
+FALSE_ALARM_RATE = 1e-6
+REFERENCE_RCS_MODEL = "swerling1"
 CHIRPS_PER_FRAME_CHOICES = [16, 32, 64, 128, 256, 512]
 SAMPLES_PER_CHIRP_CHOICES = [64, 128, 256, 512, 1024]
 ASSUMED_NOISE_FIGURE_DB = 12.0
@@ -114,22 +117,34 @@ def spec_to_params(spec: RadarSpec) -> tuple[RadarParams, list[str]]:
         frame_period_s=frame_period_s, tx_power_dbm=0.0, antenna_gain_dbi=float(antenna_gain_dbi),
         noise_figure_db=ASSUMED_NOISE_FIGURE_DB, system_loss_db=ASSUMED_SYSTEM_LOSS_DB,
         azimuth_beamwidth_deg=horizontal_fov, elevation_beamwidth_deg=vertical_fov)
-    # Calibrate transmit power so the reference target reaches DETECTION_SNR_DB at
+    # Calibrate transmit power so the reference target is detected with Pd = 90 % at
     # the stated detection range (this lumps power, gain and noise into one number).
     snr_at_0dbm = radar.snr_per_sample(spec.detection_range_m,
                                        10 ** (spec.reference_rcs_dbsm / 10))
-    radar.tx_power_dbm = float(DETECTION_SNR_DB
-                               - 10 * np.log10(snr_at_0dbm * radar.processing_gain))
+    radar.tx_power_dbm = float(10 * np.log10(detection_snr_needed(radar)
+                                             / (snr_at_0dbm * radar.map_snr_gain)))
     return radar, notes
 
 
-def detection_range_m(radar: RadarParams, rcs_m2: float) -> float:
-    """Boresight range at which a target of this RCS reaches DETECTION_SNR_DB.
+def detection_threshold(radar: RadarParams) -> float:
+    """CFAR threshold (linear, over mean noise) for FALSE_ALARM_RATE on this radar."""
+    return threshold_for_pfa(FALSE_ALARM_RATE, radar.num_rx_channels)
+
+
+def detection_snr_needed(radar: RadarParams, rcs_model: str = REFERENCE_RCS_MODEL) -> float:
+    """Range-Doppler-map SNR (linear, per channel) that gives Pd = DETECTION_PD."""
+    return snr_needed(DETECTION_PD, radar.num_rx_channels, detection_threshold(radar),
+                      rcs_model)
+
+
+def detection_range_m(radar: RadarParams, rcs_m2: float,
+                      rcs_model: str = REFERENCE_RCS_MODEL) -> float:
+    """Boresight range at which a target of this RCS is detected 90 % of the time.
 
     SNR falls as 1/R^4, so R = R_1m * (SNR_1m / SNR_needed)^(1/4).
     """
-    snr_at_1m = radar.snr_per_sample(1.0, rcs_m2) * radar.processing_gain
-    return float((snr_at_1m / 10 ** (DETECTION_SNR_DB / 10)) ** 0.25)
+    snr_at_1m = radar.snr_per_sample(1.0, rcs_m2) * radar.map_snr_gain
+    return float((snr_at_1m / detection_snr_needed(radar, rcs_model)) ** 0.25)
 
 
 def params_to_spec(radar: RadarParams, name="Custom", price_usd=0.0,
@@ -152,8 +167,8 @@ GOOD, MARGINAL, POOR, NA = "good", "marginal", "poor", "n/a"
 class TargetEval:
     name: str
     kind: str
-    detection_range_m: float            # for this target's RCS, on boresight
-    detected_fraction: float            # share of the time it is predicted detectable
+    detection_range_m: float            # for this target's RCS (Pd 90 %), on boresight
+    detected_fraction: float            # expected share of frames in which it is detected
     in_fov_fraction: float              # share of the time inside the beam (angle only)
     min_range_m: float
     max_range_m: float
@@ -209,13 +224,15 @@ def evaluate(radar: RadarParams, targets: list[Target], duration_s: float = 30.0
     for index, (target, (range_m, azimuth, elevation, radial_speed)) in enumerate(
             zip(targets, tracks)):
         rcs_m2 = target.total_rcs_m2()
-        snr_db = 10 * np.log10(radar.snr_per_sample(range_m, rcs_m2,
-                                                    radar.beam_gain(azimuth, elevation))
-                               * radar.processing_gain + 1e-30)
+        rcs_model = target.resolved_rcs_model()
+        map_snr = (radar.snr_per_sample(range_m, rcs_m2, radar.beam_gain(azimuth, elevation))
+                   * radar.map_snr_gain)
         in_range = range_m < radar.max_range_m * 0.999
         in_fov = ((np.abs(azimuth) <= np.radians(radar.azimuth_beamwidth_deg / 2))
                   & (np.abs(elevation) <= np.radians(radar.elevation_beamwidth_deg / 2)))
-        detected = (snr_db >= DETECTION_SNR_DB) & in_range
+        detection_probability = np.where(
+            in_range, probability_of_detection(map_snr, radar.num_rx_channels,
+                                               detection_threshold(radar), rcs_model), 0.0)
         max_radial_speed = float(np.max(np.abs(radial_speed)))
         speed_ok = max_radial_speed < radar.max_velocity_mps
 
@@ -241,14 +258,15 @@ def evaluate(radar: RadarParams, targets: list[Target], duration_s: float = 30.0
                 micro_rating = GOOD
 
         reasons = []
-        detected_fraction = float(np.mean(detected))
+        detected_fraction = float(np.mean(detection_probability))
         if detected_fraction < 0.9:
             # why is it missed? split the missed time into its causes, largest first
-            missed = ~detected
+            missed = 1.0 - detection_probability
             causes = [
-                (np.mean(missed & ~in_range), "beyond the radar's max range"),
-                (np.mean(missed & in_range & ~in_fov), "outside the field of view"),
-                (np.mean(missed & in_range & in_fov), "too far away for its size (signal too weak)"),
+                (np.mean(missed * ~in_range), "beyond the radar's max range"),
+                (np.mean(missed * (in_range & ~in_fov)), "outside the field of view"),
+                (np.mean(missed * (in_range & in_fov)),
+                 "too far away for its size (signal too weak)"),
             ]
             for fraction, text in sorted(causes, key=lambda cause: -cause[0]):
                 if fraction >= 0.05:
@@ -272,7 +290,7 @@ def evaluate(radar: RadarParams, targets: list[Target], duration_s: float = 30.0
 
         evaluations.append(TargetEval(
             name=target.name, kind=target.kind,
-            detection_range_m=detection_range_m(radar, rcs_m2),
+            detection_range_m=detection_range_m(radar, rcs_m2, rcs_model),
             detected_fraction=detected_fraction, in_fov_fraction=float(np.mean(in_fov)),
             min_range_m=float(range_m.min()), max_range_m=float(range_m.max()),
             max_radial_speed_mps=max_radial_speed, speed_measured_ok=bool(speed_ok),
