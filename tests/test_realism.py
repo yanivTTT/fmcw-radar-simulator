@@ -231,3 +231,55 @@ def test_detection_range_60ghz_finite_and_monotone():
     assert all(np.isfinite(ranges)) and np.all(np.diff(ranges) > 0)
     without = RadarParams(carrier_freq_hz=60e9, tx_power_dbm=30.0, atmospheric_absorption=False)
     assert detection_range_m(without, 10.0) > ranges[-2]
+
+
+# --------------------------------------------------------- review fixes (final)
+def test_segment_weight_matches_dense_line_integral_at_small_angles():
+    half_length = 0.125                                          # a 0.25 m segment
+    centre = np.array([0.0, 100.0, 0.0])                         # far field of the segment
+    for tilt_deg in (0.1, 0.2, 0.3, 0.5):
+        direction = np.array([np.cos(np.radians(tilt_deg)), np.sin(np.radians(tilt_deg)), 0.0])
+        points = centre + np.linspace(-1, 1, 20001)[:, None] * half_length * direction
+        ranges = np.linalg.norm(points, axis=1)
+        exact = np.mean(np.exp(1j * 4 * np.pi * (ranges - np.linalg.norm(centre))
+                               / WAVELENGTH_77GHZ_M))
+        model = segment_weight(centre[None, None], (half_length * direction)[None, None],
+                               WAVELENGTH_77GHZ_M)[0, 0]
+        assert abs(abs(exact) - abs(model)) < 0.02, tilt_deg   # old (wrong) x/2: 0.2-0.4
+
+
+def _mean_rotor_power(target, wavelength_m, monkeypatch, segment_m):
+    import radar_sim.targets as targets_module
+    monkeypatch.setattr(targets_module, "MAX_BLADE_SEGMENT_M", segment_m)
+    times = np.arange(0.0, 2.0 / target.rotation_rate_hz, 1e-5 / max(target.rotation_rate_hz, 1))
+    model = target.scatterer_model(times)
+    blades = model.groups == -1
+    weight = segment_weight(model.positions_m[blades], model.half_vectors_m[blades],
+                            wavelength_m)
+    ranges = np.linalg.norm(model.positions_m[blades], axis=-1)
+    field = np.sum(np.sqrt(model.rcs_m2[blades])[:, None] * weight
+                   * np.exp(1j * 4 * np.pi * ranges / wavelength_m), axis=0)
+    return np.mean(np.abs(field) ** 2), np.max(np.abs(field) ** 2)
+
+
+def test_rotor_return_does_not_depend_on_segment_count(monkeypatch):
+    helicopter = make_preset("helicopter").copy(motion="static", speed_mps=0.0,
+                                                rotor_speed_jitter=0.0)
+    coarse = _mean_rotor_power(helicopter, WAVELENGTH_77GHZ_M, monkeypatch, 0.25)
+    fine = _mean_rotor_power(helicopter, WAVELENGTH_77GHZ_M, monkeypatch, 0.0625)
+    assert abs(10 * np.log10(coarse[0] / fine[0])) < 1.0     # mean power within 1 dB
+    assert abs(10 * np.log10(coarse[1] / fine[1])) < 1.0     # flash peak within 1 dB
+
+
+def test_parked_car_does_not_twinkle():
+    car = make_preset("car").copy(motion="static", speed_mps=0.0)
+    factors = car.fluctuation(np.linspace(0.0, 10.0, 400), WAVELENGTH_77GHZ_M)
+    assert np.allclose(factors, factors[:, :1])
+
+
+def test_two_drones_have_different_rotor_speeds():
+    first, second = make_preset("drone", 0), make_preset("drone", 1)
+    times = np.arange(0.0, 1.0, 1e-4)
+    a = first.scatterer_model(times).positions_m[first.scatterer_model(times).groups == -1]
+    b = second.scatterer_model(times).positions_m[second.scatterer_model(times).groups == -1]
+    assert not np.allclose(a - a.mean(axis=1, keepdims=True), b - b.mean(axis=1, keepdims=True))

@@ -80,7 +80,8 @@ def test_every_kind_and_motion_produces_valid_scatterers(kind, motion):
     positions_m, rcs_m2 = target.scatterers(np.linspace(0, 2, 50))
     assert positions_m.ndim == 3 and positions_m.shape[1:] == (50, 3)
     assert np.all(np.isfinite(positions_m)) and np.all(rcs_m2 > 0)
-    assert np.isclose(rcs_m2.sum(), target.total_rcs_m2())
+    body = target.scatterer_model(np.linspace(0, 2, 50)).groups >= 0   # blades only flash
+    assert np.isclose(rcs_m2[body].sum(), target.total_rcs_m2())
 
 
 def test_flock_rcs_is_per_bird():

@@ -69,7 +69,7 @@ def segment_weight(positions_m, half_vectors_m, wavelength_m):
     """
     projection = (np.einsum("...i,...i->...", positions_m, half_vectors_m)
                   / _slant_range(positions_m))
-    return np.sinc(2.0 * projection / wavelength_m)      # np.sinc(z) = sin(pi z) / (pi z)
+    return np.sinc(4.0 * projection / wavelength_m)      # np.sinc(z) = sin(pi z) / (pi z)
 
 
 def _look_angles(positions_m):

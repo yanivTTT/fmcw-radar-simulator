@@ -62,6 +62,7 @@ TARGET_SIZE_M = {"point": 0.1, "car": 4.5, "pedestrian": 0.6, "drone": 0.4, "fix
 ASPECT_WOBBLE_DEG = {"drone": 2.0, "bird": 4.0, "flock": 4.0, "pedestrian": 2.0,
                      "fixed_wing": 1.5, "helicopter": 1.0, "car": 0.2}
 WOBBLE_TONES_HZ = (0.4, 1.1)
+GROUND_VEHICLES = ("car",)
 
 TARGET_COLORS = [
     (255, 196, 0), (0, 200, 255), (255, 90, 160), (120, 230, 90),
@@ -84,15 +85,16 @@ def _left_unit_vector(heading_rad):
                     axis=-1)
 
 
-def _rotor_angle(t, rev_per_s, rotor_index, jitter):
+def _rotor_angle(t, rev_per_s, rotor_index, jitter, seed=0):
     """Rotor angle [rad] for a speed that wanders around rev_per_s.
 
     Each rotor gets a fixed speed offset (up to 2/3 of the jitter) plus two slow tones.
-    The angle is the exact integral of that speed, so it is continuous in time.
+    The angle is the exact integral of that speed, so it is continuous in time. `seed`
+    makes every target's rotors different.
     """
     if jitter <= 0.0:
         return 2 * np.pi * rev_per_s * t
-    rng = np.random.default_rng(1000 + rotor_index)
+    rng = np.random.default_rng([seed, 1000 + rotor_index])
     offset = rng.uniform(-1.0, 1.0) * (2.0 / 3.0) * jitter
     phases = rng.uniform(0.0, 2 * np.pi, len(ROTOR_WANDER_TONES_HZ))
     wander = np.zeros_like(t)
@@ -169,7 +171,8 @@ class ScattererModel:
     """Scatterers of a target over time.
 
     positions_m:    (S, T, 3) point positions, or segment centres
-    rcs_m2:         (S,) RCS of each scatterer (for a segment: when it flashes)
+    rcs_m2:         (S,) RCS of each scatterer. Segments of one blade add up coherently to
+                    the blade's peak-flash RCS when it lies across the beam.
     half_vectors_m: (S, T, 3) half of each segment (centre to one end); zero for points
     groups:         (S,) rigid part that fluctuates together (-1 = no RCS fluctuation)
     """
@@ -252,6 +255,7 @@ class Target:
         rate_hz = self.rotation_rate_hz
         blade_m = max(self.blade_length_m, 0.01)
         jitter = self.resolved_rotor_speed_jitter()
+        rotor_seed = zlib.crc32(self.name.encode("utf-8"))
 
         body_offsets, body_rcs_share, body_groups = [], [], []     # offsets in the body frame
         segment_centres, segment_halves, segment_rcs_share = [], [], []   # world frame
@@ -275,8 +279,12 @@ class Target:
             edges = np.linspace(root_fraction * length_m, length_m, num_segments + 1)
             centres = 0.5 * (edges[1:] + edges[:-1])
             half_length = 0.5 * (edges[1] - edges[0])
-            share_per_segment = rcs_share / (num_blades * num_segments)
-            spin_angle = spin * _rotor_angle(t, rev_per_s, rotor_index, jitter) + start_angle
+            # rcs_share = peak-flash RCS of the whole rotor. Each segment's amplitude is its
+            # fraction of the blade, so the segments add up to the blade's line integral
+            # whatever the number of segments.
+            share_per_segment = rcs_share / num_blades / num_segments ** 2
+            spin_angle = (spin * _rotor_angle(t, rev_per_s, rotor_index, jitter, rotor_seed)
+                          + start_angle)
             for blade in range(num_blades):
                 angle = spin_angle + blade * 2 * np.pi / num_blades
                 cos_a, sin_a = np.cos(angle)[:, None], np.sin(angle)[:, None]
@@ -443,6 +451,8 @@ class Target:
         azimuth = np.arctan2(across, along)
         elevation = np.arcsin(np.clip(to_radar[:, 2], -1.0, 1.0))
         wobble_rad = np.radians(ASPECT_WOBBLE_DEG.get(self.kind, 0.0))
+        if self.kind in GROUND_VEHICLES and (self.motion == "static" or self.speed_mps <= 0.0):
+            wobble_rad = 0.0                     # a parked vehicle does not rock
         size_m = TARGET_SIZE_M.get(self.kind, 1.0)
         base_seed = zlib.crc32(self.name.encode("utf-8"))
         factors = []
@@ -456,7 +466,13 @@ class Target:
         return np.stack(factors, axis=0)
 
     def total_rcs_m2(self) -> float:
-        return float(self.scatterers(np.array([self.motion_start_time_s]))[1].sum())
+        """Mean RCS of the target: all its parts except rotor blades.
+
+        Blades only flash briefly; averaged over a turn they add very little, so the
+        radar equation and the detection statistics use the body.
+        """
+        model = self.scatterer_model(np.array([self.motion_start_time_s]))
+        return float(model.rcs_m2[model.groups >= 0].sum())
 
     def copy(self, **changes) -> "Target":
         return replace(self, **changes)
