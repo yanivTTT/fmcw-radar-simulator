@@ -69,6 +69,8 @@ class RadarParams:
     elevation_beamwidth_deg: float = 60.0  # 3 dB beam width, vertical
     atmospheric_absorption: bool = True    # oxygen / water vapour loss (big at 60 GHz)
     rain_rate_mm_per_h: float = 0.0        # rain between radar and target (0 = dry)
+    radar_height_m: float = 1.0            # radar above the ground (targets' altitude is above ground)
+    beam_tilt_deg: float = 0.0             # beam pointing above the horizon (+ = up)
 
     # ---- derived quantities -------------------------------------------------
     @property
@@ -197,8 +199,9 @@ class RadarParams:
         """One-way antenna power pattern relative to boresight (Gaussian main lobe)."""
         az_width = np.radians(max(self.azimuth_beamwidth_deg, 1.0))
         el_width = np.radians(max(self.elevation_beamwidth_deg, 1.0))
+        off_axis_elevation = elevation_rad - np.radians(self.beam_tilt_deg)
         gain = np.exp(-4.0 * np.log(2.0) * ((azimuth_rad / az_width) ** 2
-                                            + (elevation_rad / el_width) ** 2))
+                                            + (off_axis_elevation / el_width) ** 2))
         return np.where(np.abs(azimuth_rad) < np.pi / 2, gain, 0.0)   # nothing behind
 
     def validate(self) -> list[str]:

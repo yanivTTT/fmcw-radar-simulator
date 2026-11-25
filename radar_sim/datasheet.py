@@ -229,8 +229,9 @@ def evaluate(radar: RadarParams, targets: list[Target], duration_s: float = 30.0
         times_s = target.motion_start_time_s + elapsed_s
         now, _, _ = target.body_state(times_s)
         a_moment_later, _, _ = target.body_state(times_s + 1e-3)
-        range_m, azimuth, elevation = _range_and_angles(now)
-        radial_speed = (_range_and_angles(a_moment_later)[0] - range_m) / 1e-3
+        radar_position = np.array([0.0, 0.0, radar.radar_height_m])
+        range_m, azimuth, elevation = _range_and_angles(now - radar_position)
+        radial_speed = (_range_and_angles(a_moment_later - radar_position)[0] - range_m) / 1e-3
         tracks.append((range_m, azimuth, elevation, radial_speed))
 
     evaluations = []

@@ -12,6 +12,7 @@ from PyQt6 import QtCore, QtGui, QtWidgets
 
 from . import wav2vec2_analysis
 from .config import RadarParams
+from .environment import GROUND_TYPES, POLARISATIONS
 from .datasheet import (DETECTION_PD, EXAMPLE_SPECS, FALSE_ALARM_RATE, GOOD, MARGINAL, NA,
                         POOR, RadarSpec, detection_range_m, evaluate, params_to_spec, spec_to_params)
 from .simulator import RadarSimulator
@@ -366,6 +367,7 @@ class RadarWindow(QtWidgets.QMainWindow):
         panel_layout = QtWidgets.QVBoxLayout(panel)
         panel_layout.setContentsMargins(6, 6, 6, 6)
         panel_layout.addWidget(self._build_simulation_group())
+        panel_layout.addWidget(self._build_installation_group())
         panel_layout.addWidget(self._build_radar_group())
         panel_layout.addWidget(self._build_target_group())
         panel_layout.addWidget(self._build_display_group())
@@ -519,10 +521,48 @@ class RadarWindow(QtWidgets.QMainWindow):
         self._on_false_alarm_rate_changed()
         return box
 
+    def _build_installation_group(self):
+        box = QtWidgets.QGroupBox("Installation && ground")
+        form = QtWidgets.QFormLayout(box)
+        self.radar_height_spin = _float_spin(1.0, 0.0, 500.0, 0.25, 2, " m")
+        self.radar_height_spin.setToolTip("Height of the radar above the ground. Target "
+                                          "altitudes are heights above the ground.")
+        self.radar_height_spin.valueChanged.connect(self._on_environment_changed)
+        form.addRow("Radar height", self.radar_height_spin)
+        self.beam_tilt_spin = _float_spin(0.0, -45.0, 90.0, 1.0, 1, " °")
+        self.beam_tilt_spin.setToolTip("Beam pointing above the horizon (+ = up)")
+        self.beam_tilt_spin.valueChanged.connect(self._on_environment_changed)
+        form.addRow("Beam tilt", self.beam_tilt_spin)
+        self.ground_combo = QtWidgets.QComboBox()
+        for key, ground in GROUND_TYPES.items():
+            self.ground_combo.addItem(ground.name, key)
+        self.ground_combo.setCurrentIndex(list(GROUND_TYPES).index(self.simulator.ground_type))
+        self.ground_combo.currentIndexChanged.connect(self._on_environment_changed)
+        form.addRow("Ground", self.ground_combo)
+        self.polarisation_combo = QtWidgets.QComboBox()
+        for polarisation in POLARISATIONS:
+            self.polarisation_combo.addItem(polarisation.capitalize(), polarisation)
+        self.polarisation_combo.currentIndexChanged.connect(self._on_environment_changed)
+        form.addRow("Polarisation", self.polarisation_combo)
+        self.multipath_checkbox = QtWidgets.QCheckBox("Ground bounce (multipath)")
+        self.multipath_checkbox.setToolTip(
+            "Echoes also reach the target and come back via the ground. Low targets then "
+            "fade in and out with range.")
+        self.multipath_checkbox.setChecked(self.simulator.multipath_enabled)
+        self.multipath_checkbox.toggled.connect(self._on_environment_changed)
+        form.addRow(self.multipath_checkbox)
+        return box
+
     def _apply_environment(self, radar):
-        """Weather and air settings are part of the scene, not of the radar."""
+        """Weather, air, installation and ground are part of the scene, not of the radar."""
         radar.atmospheric_absorption = self.absorption_checkbox.isChecked()
         radar.rain_rate_mm_per_h = float(self.rain_spin.value())
+        if hasattr(self, "radar_height_spin"):
+            radar.radar_height_m = float(self.radar_height_spin.value())
+            radar.beam_tilt_deg = float(self.beam_tilt_spin.value())
+            self.simulator.ground_type = self.ground_combo.currentData()
+            self.simulator.polarisation = self.polarisation_combo.currentData()
+            self.simulator.multipath_enabled = self.multipath_checkbox.isChecked()
         return radar
 
     def _on_environment_changed(self):

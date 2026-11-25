@@ -25,6 +25,7 @@ import numpy as np
 
 from .config import RadarParams
 from .detection import threshold_for_pfa
+from .environment import GROUND_TYPES, multipath_paths
 from .targets import Target
 
 _TINY = 1e-12                  # keeps log10 away from zero
@@ -84,6 +85,25 @@ def _look_angles(positions_m):
     azimuth = np.arctan2(x, y)
     elevation = np.arctan2(z, ground_range)
     return slant_range, azimuth, elevation, x / slant_range
+
+
+@dataclass
+class EchoPaths:
+    """Echo paths of scatterers (one per scatterer and multipath path), ready to synthesise.
+
+    range_m:           (P, T) effective range of the path at every time
+    amplitude:         (P,) per-ADC-sample amplitude (sqrt SNR) at mid-chunk
+    direction_cosine:  (P,) array phase step / pi (x / R) at mid-chunk
+    phasor:            (P, T) complex factor: path weight x flashes x fluctuation
+    """
+    range_m: np.ndarray
+    amplitude: np.ndarray
+    direction_cosine: np.ndarray
+    phasor: np.ndarray
+
+    @property
+    def size(self):
+        return self.amplitude.size
 
 
 @dataclass
@@ -192,6 +212,9 @@ class RadarSimulator:
         self.mti_enabled = False                  # static clutter removal
         self.fluctuation_enabled = True           # aspect-dependent RCS (Swerling models)
         self.frame_gaps_enabled = True            # slow time only during chirp bursts (real timing)
+        self.multipath_enabled = True             # ground bounce (two-ray)
+        self.ground_type = 'asphalt'              # key of environment.GROUND_TYPES
+        self.polarisation = 'horizontal'
         self.cfar_enabled = True
         self.cfar_false_alarm_rate = 1e-6         # chance that noise alone crosses the threshold
         self.spectrogram_gate_mode = "target"     # "target" (follow selected target) or "all"
@@ -295,13 +318,15 @@ class RadarSimulator:
         for index in target_indices:
             target = self.targets[index]
             model = target.scatterer_model(times_s)
+            model.positions_m = self.to_radar_frame(model.positions_m)
             positions.append(model.positions_m)
             rcs.append(model.rcs_m2)
             factor = segment_weight(model.positions_m, model.half_vectors_m,
                                     self.params.wavelength_m).astype(complex)
             if self.fluctuation_enabled:
                 fluctuating = model.groups >= 0
-                group_factors = target.fluctuation(times_s, self.params.wavelength_m)
+                group_factors = target.fluctuation(times_s, self.params.wavelength_m,
+                                                   self.params.radar_height_m)
                 factor[fluctuating] *= group_factors[model.groups[fluctuating]]
             factors.append(factor)
         if not positions:
@@ -309,6 +334,50 @@ class RadarSimulator:
             return np.zeros((0, num_times, 3)), np.zeros(0), np.zeros((0, num_times))
         return (np.concatenate(positions, axis=0), np.concatenate(rcs),
                 np.concatenate(factors, axis=0))
+
+    def to_radar_frame(self, positions_m):
+        """Ground-frame positions (z = height above ground) -> relative to the radar."""
+        return positions_m - np.array([0.0, 0.0, self.params.radar_height_m])
+
+    def _echo_paths(self, positions_m, rcs_m2, factors=None) -> EchoPaths:
+        """Echo paths for scatterers at radar-frame positions (S, T, 3).
+
+        With ground bounce on, every scatterer has 3 paths (direct, one bounce, two
+        bounces; see environment.multipath_paths). The radar-equation amplitude, beam
+        gain and angle are taken at mid-chunk; the range (carrier phase) at every time.
+        """
+        radar = self.params
+        num_scatterers, num_times = positions_m.shape[:2]
+        mid = num_times // 2
+        if factors is None:
+            factors = np.ones((num_scatterers, num_times), dtype=complex)
+        azimuth = np.arctan2(positions_m[:, mid, 0], positions_m[:, mid, 1])
+        x_mid = positions_m[:, mid, 0]
+        ground = GROUND_TYPES.get(self.ground_type, GROUND_TYPES["off"])
+        if self.multipath_enabled and self.ground_type != "off" and radar.radar_height_m > 0:
+            paths = multipath_paths(positions_m, radar.radar_height_m, ground,
+                                    self.polarisation, radar.wavelength_m)
+            ranges, weights = paths.range_m, paths.weight                 # (3, S, T)
+            elevation_tx = paths.elevation_tx_rad[:, :, mid]
+            elevation_rx = paths.elevation_rx_rad[:, :, mid]
+        else:
+            ranges = _slant_range(positions_m)[None]
+            weights = np.ones(ranges.shape, dtype=complex)
+            elevation = np.arctan2(positions_m[:, mid, 2],
+                                   np.hypot(positions_m[:, mid, 0], positions_m[:, mid, 1]))
+            elevation_tx = elevation_rx = elevation[None]
+        num_paths = ranges.shape[0]
+        beam = np.sqrt(radar.beam_gain(azimuth[None], elevation_tx)
+                       * radar.beam_gain(azimuth[None], elevation_rx))          # (P, S)
+        mid_range = ranges[:, :, mid]
+        amplitude = np.sqrt(radar.snr_per_sample(
+            mid_range, np.broadcast_to(rcs_m2, mid_range.shape), beam))
+        keep = (np.abs(weights).max(axis=2) > 0.0).ravel()
+        return EchoPaths(
+            range_m=ranges.reshape(num_paths * num_scatterers, num_times)[keep],
+            amplitude=amplitude.ravel()[keep],
+            direction_cosine=(x_mid[None] / mid_range).ravel()[keep],
+            phasor=(weights * factors[None]).reshape(num_paths * num_scatterers, num_times)[keep])
 
     # ------------------------------------------------------------- data cube
     def simulate_range_cube(self, frame_start_s: float):
@@ -334,8 +403,7 @@ class RadarSimulator:
         if self.clutter_enabled:
             # static returns are identical on every chirp: synthesise once, broadcast
             if self._clutter_cache is None:
-                clutter_positions = np.broadcast_to(
-                    self.clutter_positions_m[:, None, :], (self.clutter_positions_m.shape[0], 1, 3))
+                clutter_positions = self.to_radar_frame(self.clutter_positions_m)[:, None, :]
                 self._clutter_cache = self._synthesize_range_spectra(clutter_positions,
                                                                      self.clutter_rcs_m2)
             range_cube += self._clutter_cache[0]
@@ -351,28 +419,31 @@ class RadarSimulator:
         return range_cube, if_samples
 
     def _synthesize_range_spectra(self, positions_m, rcs_m2, factors=None):
-        """Range spectra (K, M, N) and rx0/chirp0 IF samples (N,) for scatterers at (S, M, 3).
+        """Range spectra (K, M, N) and rx0/chirp0 IF samples (N,) for scatterers at
+        radar-frame positions (S, M, 3).
 
         `factors` (S, M) are extra complex amplitude factors per scatterer and chirp
         (blade flashes, RCS fluctuation); None means 1.
         """
+        return self._synthesize_paths(self._echo_paths(positions_m, rcs_m2, factors),
+                                      positions_m.shape[1])
+
+    def _synthesize_paths(self, paths: EchoPaths, num_chirps: int):
+        """Range spectra (K, M, N) and rx0/chirp0 IF samples (N,) of echo paths."""
         radar = self.params
         num_rx, num_samples = radar.num_rx_channels, radar.samples_per_chirp
-        num_chirps = positions_m.shape[1]
-        range_per_chirp_m = _slant_range(positions_m)                         # (S, M)
-        mid = num_chirps // 2
-        mid_range_m, mid_azimuth, mid_elevation, mid_direction_cosine = _look_angles(
-            positions_m[:, mid])
-        amplitude = np.sqrt(radar.snr_per_sample(mid_range_m, rcs_m2,
-                                                 radar.beam_gain(mid_azimuth, mid_elevation)))
+        if paths.size == 0:
+            return (np.zeros((num_rx, num_chirps, num_samples), dtype=np.complex64),
+                    np.zeros(num_samples, complex))
+        range_per_chirp_m = np.broadcast_to(paths.range_m, (paths.size, num_chirps))
+        mid_range_m = range_per_chirp_m[:, num_chirps // 2]
+        amplitude = paths.amplitude
         within_max_range = (mid_range_m < radar.max_range_m * 0.999) & (amplitude > 0)  # IF filter
         # Doppler: exact carrier phase 4 pi R / lambda on every chirp (-> Doppler, micro-Doppler).
         # Beat frequency and angle use the mid-frame range (range migration is neglected).
         chirp_phasor = amplitude[:, None] * np.exp(
-            1j * 4 * np.pi * range_per_chirp_m / radar.wavelength_m)          # (S, M)
-        if factors is not None:
-            chirp_phasor = chirp_phasor * factors
-        antenna_phasor = np.exp(1j * np.pi * np.outer(mid_direction_cosine,
+            1j * 4 * np.pi * range_per_chirp_m / radar.wavelength_m) * paths.phasor  # (S, M)
+        antenna_phasor = np.exp(1j * np.pi * np.outer(paths.direction_cosine,
                                                       self.rx_channel_index))  # (S, K)
         beat_freq_in_bins = mid_range_m / radar.range_resolution_m             # = f_beat N / Fs
 
@@ -490,12 +561,13 @@ class RadarSimulator:
         nearby_targets = None
         if gated:
             body_centre, _, _ = self.targets[target_index].body_state(sample_times_s)
-            gate_centre_m = _slant_range(body_centre)
+            gate_centre_m = _slant_range(self.to_radar_frame(body_centre))
             # a range gate does not see targets far outside it: skip them entirely
             nearby_targets = [
                 index for index, target in enumerate(self.targets)
-                if np.min(np.abs(_slant_range(target.body_state(sample_times_s)[0])
-                                 - gate_centre_m)) < gate_half_width_m + GATE_MARGIN_M]
+                if np.min(np.abs(_slant_range(self.to_radar_frame(
+                    target.body_state(sample_times_s)[0])) - gate_centre_m))
+                < gate_half_width_m + GATE_MARGIN_M]
         positions_m, rcs_m2, factors = self._target_scatterers(sample_times_s, nearby_targets)
 
         def range_gate_weight(range_m):
@@ -507,26 +579,23 @@ class RadarSimulator:
 
         signal = np.zeros(num_new, dtype=complex)
         if rcs_m2.size:
-            range_m = _slant_range(positions_m)                            # (S, T)
-            # radar-equation amplitude varies slowly: evaluate it once per chunk
-            mid = num_new // 2
-            _, azimuth, elevation, _ = _look_angles(positions_m[:, mid])
-            amplitude = np.sqrt(radar.snr_per_sample(range_m[:, mid], rcs_m2,
-                                                     radar.beam_gain(azimuth, elevation))
-                                * radar.samples_per_chirp)   # x N: coherent gain of the range FFT
+            # radar-equation amplitude varies slowly: it is evaluated once per chunk
+            paths = self._echo_paths(positions_m, rcs_m2, factors)
+            range_m = paths.range_m                                        # (P, T)
+            amplitude = paths.amplitude * np.sqrt(radar.samples_per_chirp)  # x N: range-FFT gain
             amplitude = (amplitude[:, None] * (range_m < radar.max_range_m * 0.999)
-                         * range_gate_weight(range_m) * factors)
+                         * range_gate_weight(range_m) * paths.phasor)
             signal = np.sum(amplitude * np.exp(1j * 4 * np.pi * range_m / radar.wavelength_m),
                             axis=0)
         if self.clutter_enabled:
             # static scatterers: a constant complex value, only the gate varies in time
-            clutter_range, clutter_az, clutter_el, _ = _look_angles(self.clutter_positions_m)
-            clutter_amplitude = np.sqrt(radar.snr_per_sample(
-                clutter_range, self.clutter_rcs_m2, radar.beam_gain(clutter_az, clutter_el))
-                * radar.samples_per_chirp)
+            clutter = self._echo_paths(self.to_radar_frame(self.clutter_positions_m)[:, None, :],
+                                       self.clutter_rcs_m2)
+            clutter_range = clutter.range_m[:, 0]
+            clutter_amplitude = clutter.amplitude * np.sqrt(radar.samples_per_chirp)
             clutter_amplitude = np.where(clutter_range < radar.max_range_m * 0.999,
                                          clutter_amplitude, 0.0)
-            clutter_value = clutter_amplitude * np.exp(
+            clutter_value = clutter_amplitude * clutter.phasor[:, 0] * np.exp(
                 1j * 4 * np.pi * clutter_range / radar.wavelength_m)
             if gated:
                 signal = signal + clutter_value @ range_gate_weight(clutter_range[:, None])
@@ -665,7 +734,7 @@ class RadarSimulator:
         truths = []
         for target in self.targets:
             position, _, _ = target.body_state(np.array([time_s, time_s + step_s]))
-            range_m, azimuth, elevation, _ = _look_angles(position)
+            range_m, azimuth, elevation, _ = _look_angles(self.to_radar_frame(position))
             radial_velocity = (range_m[1] - range_m[0]) / step_s
             range_m, azimuth, elevation = range_m[0], azimuth[0], elevation[0]
             snr = radar.snr_per_sample(range_m, target.total_rcs_m2(),

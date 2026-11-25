@@ -27,6 +27,7 @@ def test_range_domain_synthesis_matches_fft_of_time_signal(monkeypatch):
     monkeypatch.setattr(simulator_module, "NEGLIGIBLE_ENERGY", 0.0)    # exact, no skipping
     radar = RadarParams(samples_per_chirp=128, chirps_per_frame=16, num_rx_channels=4)
     simulator = RadarSimulator(radar, make_scenario(list(SCENARIOS)[1]), seed=0)
+    simulator.multipath_enabled = False          # the brute force below is free space
     chirp_times_s = np.arange(radar.chirps_per_frame) * radar.chirp_duration_s
     positions_m, rcs_m2, factors = simulator._target_scatterers(chirp_times_s)
     spectra, _ = simulator._synthesize_range_spectra(positions_m, rcs_m2, factors)
@@ -54,7 +55,7 @@ def test_range_domain_synthesis_matches_fft_of_time_signal(monkeypatch):
 def test_altitude_gives_slant_range():
     target = Target(kind="point", motion="static", start_x_m=0.0, start_y_m=40.0,
                     altitude_m=30.0, speed_mps=0, rcs_dbsm=10)
-    simulator = RadarSimulator(RadarParams(), [target], seed=1)
+    simulator = RadarSimulator(RadarParams(radar_height_m=0.0), [target], seed=1)
     simulator.clutter_enabled = False
     frame = simulator.step(0.0)
     range_bin = np.unravel_index(np.argmax(frame.range_doppler_db),

@@ -432,7 +432,7 @@ class Target:
             return self.rcs_model
         return DEFAULT_RCS_MODEL.get(self.kind, "swerling1")
 
-    def fluctuation(self, times_s, wavelength_m) -> np.ndarray:
+    def fluctuation(self, times_s, wavelength_m, radar_height_m: float = 0.0) -> np.ndarray:
         """Complex RCS factor (groups, T) of every rigid part, mean power 1.
 
         It depends on the direction the radar sees the target from, so it changes as the
@@ -444,6 +444,7 @@ class Target:
         if model == "swerling0":
             return np.ones((num_groups, body_centre.shape[0]), dtype=complex)
         t = np.atleast_1d(np.asarray(times_s, dtype=float)) - self.motion_start_time_s
+        body_centre = body_centre - np.array([0.0, 0.0, radar_height_m])   # radar frame
         to_radar = -body_centre / np.maximum(np.linalg.norm(body_centre, axis=-1,
                                                             keepdims=True), 1e-6)
         along = np.einsum("ti,ti->t", to_radar, _forward_unit_vector(heading))
