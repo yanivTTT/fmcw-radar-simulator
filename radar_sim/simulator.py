@@ -28,6 +28,8 @@ from .targets import Target
 
 _TINY = 1e-12                  # keeps log10 away from zero
 KERNEL_HALF_WIDTH_BINS = 12    # range bins kept each side of a target (Hann sidelobes < -70 dB)
+GATE_MARGIN_M = 30.0           # targets whose body is farther than this outside the gate are skipped
+NEGLIGIBLE_ENERGY = 1e-3      # frame energy (noise floor = 1) below which a scatterer is skipped
 
 
 def _hann_window_dft(bin_offset, num_bins):
@@ -54,6 +56,19 @@ def _power(values):
 def _slant_range(positions_m):
     """Straight-line distance from the radar to positions (..., 3)."""
     return np.maximum(np.sqrt(np.einsum("...i,...i->...", positions_m, positions_m)), 1e-3)
+
+
+def segment_weight(positions_m, half_vectors_m, wavelength_m):
+    """Relative amplitude of a straight line scatterer (rotor blade segment).
+
+    Integrating the echo phase 4 pi R / lambda along a straight segment gives
+    sin(x) / x with x = (4 pi / lambda) * (u . h): u is the unit line of sight to the
+    segment centre and h is half the segment. It is 1 when the segment lies across the
+    line of sight (the blade "flash") and drops fast otherwise. Points (h = 0) give 1.
+    """
+    projection = (np.einsum("...i,...i->...", positions_m, half_vectors_m)
+                  / _slant_range(positions_m))
+    return np.sinc(2.0 * projection / wavelength_m)      # np.sinc(z) = sin(pi z) / (pi z)
 
 
 def _look_angles(positions_m):
@@ -263,23 +278,24 @@ class RadarSimulator:
         return (np.arange(window) - window // 2) / window * 2.0 * self.params.max_velocity_mps
 
     # ------------------------------------------------------------ scatterers
-    def _all_scatterers(self, times_s, include_clutter=True):
-        """Positions (S, T, 3), RCS (S,) and owning target index (S,) (-1 = clutter)."""
-        positions, rcs, owner = [], [], []
-        for index, target in enumerate(self.targets):
-            target_positions, target_rcs = target.scatterers(times_s)
-            positions.append(target_positions)
-            rcs.append(target_rcs)
-            owner.append(np.full(target_rcs.size, index))
-        if self.clutter_enabled and include_clutter:
-            num_clutter = self.clutter_positions_m.shape[0]
-            positions.append(np.broadcast_to(self.clutter_positions_m[:, None, :],
-                                             (num_clutter, np.size(times_s), 3)))
-            rcs.append(self.clutter_rcs_m2)
-            owner.append(np.full(num_clutter, -1))
+    def _target_scatterers(self, times_s, target_indices=None):
+        """Scatterers of the targets (all, or `target_indices`): positions (S, T, 3),
+        RCS (S,) and the complex amplitude factor (S, T) of each one (blade flashes)."""
+        positions, rcs, factors = [], [], []
+        if target_indices is None:
+            target_indices = range(len(self.targets))
+        for index in target_indices:
+            target = self.targets[index]
+            model = target.scatterer_model(times_s)
+            positions.append(model.positions_m)
+            rcs.append(model.rcs_m2)
+            factors.append(segment_weight(model.positions_m, model.half_vectors_m,
+                                          self.params.wavelength_m))
         if not positions:
-            return np.zeros((0, np.size(times_s), 3)), np.zeros(0), np.zeros(0, dtype=int)
-        return np.concatenate(positions, axis=0), np.concatenate(rcs), np.concatenate(owner)
+            num_times = np.size(times_s)
+            return np.zeros((0, num_times, 3)), np.zeros(0), np.zeros((0, num_times))
+        return (np.concatenate(positions, axis=0), np.concatenate(rcs),
+                np.concatenate(factors, axis=0))
 
     # ------------------------------------------------------------- data cube
     def simulate_range_cube(self, frame_start_s: float):
@@ -292,13 +308,14 @@ class RadarSimulator:
         """
         radar = self.params
         chirp_start_times_s = frame_start_s + np.arange(radar.chirps_per_frame) * radar.chirp_duration_s
-        positions_m, rcs_m2, _ = self._all_scatterers(chirp_start_times_s, include_clutter=False)
+        positions_m, rcs_m2, factors = self._target_scatterers(chirp_start_times_s)
         num_rx, num_chirps, num_samples = (radar.num_rx_channels, radar.chirps_per_frame,
                                            radar.samples_per_chirp)
         range_cube = np.zeros((num_rx, num_chirps, num_samples), dtype=np.complex64)
         if_samples = np.zeros(num_samples, dtype=complex)
         if rcs_m2.size:
-            target_spectra, target_if = self._synthesize_range_spectra(positions_m, rcs_m2)
+            target_spectra, target_if = self._synthesize_range_spectra(positions_m, rcs_m2,
+                                                                       factors)
             range_cube += target_spectra
             if_samples += target_if
         if self.clutter_enabled:
@@ -320,8 +337,12 @@ class RadarSimulator:
                            + 1j * self.random.standard_normal(num_samples)) * np.sqrt(0.5)
         return range_cube, if_samples
 
-    def _synthesize_range_spectra(self, positions_m, rcs_m2):
-        """Range spectra (K, M, N) and rx0/chirp0 IF samples (N,) for scatterers at (S, M, 3)."""
+    def _synthesize_range_spectra(self, positions_m, rcs_m2, factors=None):
+        """Range spectra (K, M, N) and rx0/chirp0 IF samples (N,) for scatterers at (S, M, 3).
+
+        `factors` (S, M) are extra complex amplitude factors per scatterer and chirp
+        (blade flashes, RCS fluctuation); None means 1.
+        """
         radar = self.params
         num_rx, num_samples = radar.num_rx_channels, radar.samples_per_chirp
         num_chirps = positions_m.shape[1]
@@ -336,6 +357,8 @@ class RadarSimulator:
         # Beat frequency and angle use the mid-frame range (range migration is neglected).
         chirp_phasor = amplitude[:, None] * np.exp(
             1j * 4 * np.pi * range_per_chirp_m / radar.wavelength_m)          # (S, M)
+        if factors is not None:
+            chirp_phasor = chirp_phasor * factors
         antenna_phasor = np.exp(1j * np.pi * np.outer(mid_direction_cosine,
                                                       self.rx_channel_index))  # (S, K)
         beat_freq_in_bins = mid_range_m / radar.range_resolution_m             # = f_beat N / Fs
@@ -349,7 +372,11 @@ class RadarSimulator:
         kernel_bins %= num_samples
         chirp_antenna_coeff = (chirp_phasor[:, :, None]
                                * antenna_phasor[:, None, :]).astype(np.complex64)  # (S, M, K)
-        for s in np.nonzero(within_max_range)[0]:
+        # skip scatterers whose whole-frame return would sit > 30 dB under the noise floor
+        # (e.g. blade segments that do not flash during this frame)
+        frame_energy = np.sum(_power(chirp_phasor), axis=1) * num_samples
+        audible = within_max_range & (frame_energy > NEGLIGIBLE_ENERGY)
+        for s in np.nonzero(audible)[0]:
             spectra[kernel_bins[s]] += (kernel_values[s][:, None, None]
                                         * chirp_antenna_coeff[s][None])
         spectra = spectra.transpose(2, 1, 0)                                   # -> (K, M, N)
@@ -380,14 +407,19 @@ class RadarSimulator:
             num_new = max_new
         sample_times_s = self._next_slow_time_s + np.arange(num_new) * chirp_s
         self._next_slow_time_s = sample_times_s[-1] + chirp_s
-        positions_m, rcs_m2, _ = self._all_scatterers(sample_times_s, include_clutter=False)
-
         target_index = self.spectrogram_target_index
         gated = self.spectrogram_gate_mode == "target" and 0 <= target_index < len(self.targets)
         gate_half_width_m = max(self.spectrogram_gate_width_m / 2.0, radar.range_resolution_m)
+        nearby_targets = None
         if gated:
             body_centre, _, _ = self.targets[target_index].body_state(sample_times_s)
             gate_centre_m = _slant_range(body_centre)
+            # a range gate does not see targets far outside it: skip them entirely
+            nearby_targets = [
+                index for index, target in enumerate(self.targets)
+                if np.min(np.abs(_slant_range(target.body_state(sample_times_s)[0])
+                                 - gate_centre_m)) < gate_half_width_m + GATE_MARGIN_M]
+        positions_m, rcs_m2, factors = self._target_scatterers(sample_times_s, nearby_targets)
 
         def range_gate_weight(range_m):
             """Flat-top gate: 1 inside, falls to half amplitude at +/- half width."""
@@ -406,7 +438,7 @@ class RadarSimulator:
                                                      radar.beam_gain(azimuth, elevation))
                                 * radar.samples_per_chirp)   # x N: coherent gain of the range FFT
             amplitude = (amplitude[:, None] * (range_m < radar.max_range_m * 0.999)
-                         * range_gate_weight(range_m))
+                         * range_gate_weight(range_m) * factors)
             signal = np.sum(amplitude * np.exp(1j * 4 * np.pi * range_m / radar.wavelength_m),
                             axis=0)
         if self.clutter_enabled:

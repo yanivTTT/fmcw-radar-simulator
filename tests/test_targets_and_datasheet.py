@@ -4,18 +4,32 @@ import pytest
 from radar_sim import RadarParams, RadarSimulator, Target
 from radar_sim.datasheet import (EXAMPLE_SPECS, RadarSpec, detection_range_m, evaluate,
                                  spec_to_params)
+from radar_sim import simulator as simulator_module
 from radar_sim.simulator import _look_angles, _slant_range
 from radar_sim.targets import (BIRDS_PER_FLOCK, KINDS, MOTIONS, SCENARIOS, make_preset,
                                make_scenario)
 
 
-def test_range_domain_synthesis_matches_fft_of_time_signal():
-    """The analytic range spectrum must equal FFT(window * time-domain beat signal)."""
+def test_skipping_weak_scatterers_stays_far_below_the_noise(monkeypatch):
     radar = RadarParams(samples_per_chirp=128, chirps_per_frame=16, num_rx_channels=4)
     simulator = RadarSimulator(radar, make_scenario(list(SCENARIOS)[1]), seed=0)
     chirp_times_s = np.arange(radar.chirps_per_frame) * radar.chirp_duration_s
-    positions_m, rcs_m2, _ = simulator._all_scatterers(chirp_times_s, include_clutter=False)
-    spectra, _ = simulator._synthesize_range_spectra(positions_m, rcs_m2)
+    scatterers = simulator._target_scatterers(chirp_times_s)
+    with_skipping, _ = simulator._synthesize_range_spectra(*scatterers)
+    monkeypatch.setattr(simulator_module, "NEGLIGIBLE_ENERGY", 0.0)
+    exact, _ = simulator._synthesize_range_spectra(*scatterers)
+    noise_std_per_bin = np.sqrt(simulator.noise_power_range_fft)
+    assert np.abs(with_skipping - exact).max() < 0.05 * noise_std_per_bin     # < -26 dB
+
+
+def test_range_domain_synthesis_matches_fft_of_time_signal(monkeypatch):
+    """The analytic range spectrum must equal FFT(window * time-domain beat signal)."""
+    monkeypatch.setattr(simulator_module, "NEGLIGIBLE_ENERGY", 0.0)    # exact, no skipping
+    radar = RadarParams(samples_per_chirp=128, chirps_per_frame=16, num_rx_channels=4)
+    simulator = RadarSimulator(radar, make_scenario(list(SCENARIOS)[1]), seed=0)
+    chirp_times_s = np.arange(radar.chirps_per_frame) * radar.chirp_duration_s
+    positions_m, rcs_m2, factors = simulator._target_scatterers(chirp_times_s)
+    spectra, _ = simulator._synthesize_range_spectra(positions_m, rcs_m2, factors)
 
     # brute force: build every ADC sample with the same model, then FFT over fast time
     range_per_chirp = _slant_range(positions_m)
@@ -25,7 +39,7 @@ def test_range_domain_synthesis_matches_fft_of_time_signal():
                                              radar.beam_gain(azimuth, elevation)))
     amplitude = np.where(mid_range < radar.max_range_m * 0.999, amplitude, 0.0)
     chirp_phasor = amplitude[:, None] * np.exp(1j * 4 * np.pi * range_per_chirp
-                                               / radar.wavelength_m)
+                                               / radar.wavelength_m) * factors
     antenna_phasor = np.exp(1j * np.pi * np.outer(direction_cosine,
                                                   np.arange(radar.num_rx_channels)))
     beat_tone = np.exp(1j * 2 * np.pi * np.outer(mid_range / radar.range_resolution_m,

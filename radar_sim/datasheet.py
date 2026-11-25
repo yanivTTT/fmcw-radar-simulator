@@ -179,7 +179,10 @@ def _micro_doppler_speeds(target: Target, start_s: float):
     rate_hz = max(target.rotation_rate_hz, 0.5)
     step_s = float(np.clip(1.0 / (40 * rate_hz), 2e-4, 5e-3))   # ~40 samples per rotation
     times_s = start_s + np.arange(0.0, 1.5, step_s)
-    positions_m, _ = target.scatterers(times_s)
+    model = target.scatterer_model(times_s)
+    # both ends of every blade segment (points have zero half-vectors), so blade tips count
+    positions_m = np.concatenate([model.positions_m + model.half_vectors_m,
+                                  model.positions_m - model.half_vectors_m])
     part_range = _range_and_angles(positions_m)[0]               # (S, T)
     part_speed = np.diff(part_range, axis=1) / step_s
     body_centre, _, _ = target.body_state(times_s)
