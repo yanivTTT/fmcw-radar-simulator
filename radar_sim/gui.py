@@ -15,8 +15,9 @@ from .config import RadarParams
 from .datasheet import (DETECTION_SNR_DB, EXAMPLE_SPECS, GOOD, MARGINAL, NA, POOR, RadarSpec,
                         detection_range_m, evaluate, params_to_spec, spec_to_params)
 from .simulator import RadarSimulator
-from .targets import (KIND_LABELS, KINDS, MOTION_LABELS, MOTIONS, SCENARIOS, TARGET_COLORS,
-                      Target, default_scenario, make_preset, make_scenario)
+from .targets import (KIND_LABELS, KINDS, MOTION_LABELS, MOTIONS, RCS_MODEL_LABELS, RCS_MODELS,
+                      SCENARIOS, TARGET_COLORS, Target, default_scenario, make_preset,
+                      make_scenario)
 
 pg.setConfigOptions(imageAxisOrder="row-major", antialias=True,
                     background="#0f1317", foreground="#c9d1d9")
@@ -469,8 +470,13 @@ class RadarWindow(QtWidgets.QMainWindow):
         self.clutter_checkbox = QtWidgets.QCheckBox("Static environment clutter")
         self.mti_checkbox = QtWidgets.QCheckBox("Static clutter removal (MTI)")
         self.cfar_checkbox = QtWidgets.QCheckBox("CFAR detection")
+        self.fluctuation_checkbox = QtWidgets.QCheckBox("Echo fluctuation (Swerling)")
+        self.fluctuation_checkbox.setToolTip(
+            "Real echoes get stronger and weaker as the viewing angle changes. "
+            "Untick for an idealised, steady echo.")
         checkboxes = [(self.noise_checkbox, "noise_enabled"),
                       (self.clutter_checkbox, "clutter_enabled"),
+                      (self.fluctuation_checkbox, "fluctuation_enabled"),
                       (self.mti_checkbox, "mti_enabled"),
                       (self.cfar_checkbox, "cfar_enabled")]
         for row, (checkbox, simulator_flag) in enumerate(checkboxes):
@@ -478,12 +484,12 @@ class RadarWindow(QtWidgets.QMainWindow):
             checkbox.toggled.connect(
                 lambda checked, flag=simulator_flag: setattr(self.simulator, flag, checked))
             layout.addWidget(checkbox, 2 + row, 0, 1, 3)
-        layout.addWidget(QtWidgets.QLabel("CFAR threshold"), 6, 0)
+        layout.addWidget(QtWidgets.QLabel("CFAR threshold"), 2 + len(checkboxes), 0)
         self.cfar_threshold_spin = _float_spin(self.simulator.cfar_threshold_db, 3.0, 40.0, 0.5,
                                                1, " dB")
         self.cfar_threshold_spin.valueChanged.connect(
             lambda value: setattr(self.simulator, "cfar_threshold_db", value))
-        layout.addWidget(self.cfar_threshold_spin, 6, 1, 1, 2)
+        layout.addWidget(self.cfar_threshold_spin, 2 + len(checkboxes), 1, 1, 2)
         return box
 
     # ---------------------------------------------------------- radar group
@@ -611,9 +617,16 @@ class RadarWindow(QtWidgets.QMainWindow):
         for motion in MOTIONS:
             self.motion_combo.addItem(MOTION_LABELS[motion], motion)
         self.motion_combo.currentIndexChanged.connect(self._on_target_edited)
+        self.rcs_model_combo = QtWidgets.QComboBox()
+        for rcs_model in RCS_MODELS:
+            self.rcs_model_combo.addItem(RCS_MODEL_LABELS[rcs_model], rcs_model)
+        self.rcs_model_combo.setToolTip(
+            "How the echo strength flickers as the viewing angle changes")
+        self.rcs_model_combo.currentIndexChanged.connect(self._on_target_edited)
         self.target_form.addRow("Name", self.name_edit)
         self.target_form.addRow("Type", self.kind_combo)
         self.target_form.addRow("Motion", self.motion_combo)
+        self.target_form.addRow("Echo fluctuation", self.rcs_model_combo)
         self.target_spins = {}
         for attr, label, minimum, maximum, step, decimals, suffix in TARGET_FIELDS:
             spin = _float_spin(0.0, minimum, maximum, step, decimals, suffix)
@@ -935,13 +948,14 @@ class RadarWindow(QtWidgets.QMainWindow):
         target = self._selected_target()
         self._updating_widgets = True
         has_target = target is not None
-        for widget in [self.name_edit, self.kind_combo, self.motion_combo,
+        for widget in [self.name_edit, self.kind_combo, self.motion_combo, self.rcs_model_combo,
                        *self.target_spins.values()]:
             widget.setEnabled(has_target)
         if target is not None:
             self.name_edit.setText(target.name)
             self.kind_combo.setCurrentIndex(KINDS.index(target.kind))
             self.motion_combo.setCurrentIndex(MOTIONS.index(target.motion))
+            self.rcs_model_combo.setCurrentIndex(RCS_MODELS.index(target.rcs_model))
             for attr, spin in self.target_spins.items():
                 spin.setValue(getattr(target, attr))
         self._updating_widgets = False
@@ -1000,6 +1014,7 @@ class RadarWindow(QtWidgets.QMainWindow):
         target.name = self.name_edit.text() or target.name
         target.kind = self.kind_combo.currentData()
         target.motion = self.motion_combo.currentData()
+        target.rcs_model = self.rcs_model_combo.currentData()
         for attr, spin in self.target_spins.items():
             setattr(target, attr, float(spin.value()))
         if (target.motion, *[getattr(target, attr) for attr in MOTION_FIELDS]) != motion_before:

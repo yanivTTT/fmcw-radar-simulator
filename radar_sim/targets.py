@@ -11,6 +11,7 @@ only when it lies across the radar's line of sight, like a real blade.
 """
 from __future__ import annotations
 
+import zlib
 from dataclasses import dataclass, field, replace
 
 import numpy as np
@@ -44,6 +45,23 @@ MAX_BLADE_SEGMENT_M = 0.25      # rotor blades are split into straight segments 
 DEFAULT_ROTOR_SPEED_JITTER = {"drone": 0.03, "fixed_wing": 0.03, "helicopter": 0.005,
                               "turbine": 0.005}
 ROTOR_WANDER_TONES_HZ = (0.23, 0.71)
+
+# RCS fluctuation. Real echoes change strength as the viewing angle changes, because the
+# returns of the many parts of a body add up with different phases. The pattern
+# decorrelates every lambda / (2 D) radians of aspect change (D = target size).
+# Swerling 0: steady (corner reflector); 1: many similar parts (aircraft, drone, bird,
+# person); 3: one dominant part plus many small ones (car, wind turbine).
+RCS_MODELS = ["auto", "swerling0", "swerling1", "swerling3"]
+RCS_MODEL_LABELS = {"auto": "Typical for the type", "swerling0": "Steady (Swerling 0)",
+                    "swerling1": "Many parts (Swerling 1)",
+                    "swerling3": "One big part + many small (Swerling 3)"}
+DEFAULT_RCS_MODEL = {"point": "swerling0", "car": "swerling3", "turbine": "swerling3"}
+TARGET_SIZE_M = {"point": 0.1, "car": 4.5, "pedestrian": 0.6, "drone": 0.4, "fixed_wing": 2.0,
+                 "helicopter": 10.0, "bird": 0.3, "flock": 0.3, "turbine": 3.0}
+# small attitude wobble of the platform (wind, gait, suspension), degrees
+ASPECT_WOBBLE_DEG = {"drone": 2.0, "bird": 4.0, "flock": 4.0, "pedestrian": 2.0,
+                     "fixed_wing": 1.5, "helicopter": 1.0, "car": 0.2}
+WOBBLE_TONES_HZ = (0.4, 1.1)
 
 TARGET_COLORS = [
     (255, 196, 0), (0, 200, 255), (255, 90, 160), (120, 230, 90),
@@ -85,6 +103,67 @@ def _rotor_angle(t, rev_per_s, rotor_index, jitter):
     return 2 * np.pi * rev_per_s * (1.0 + offset) * (t + wander)
 
 
+_HASH_MULTIPLIERS = (np.uint64(0x9E3779B97F4A7C15), np.uint64(0xC2B2AE3D27D4EB4F),
+                     np.uint64(0x165667B19E3779F9))
+
+
+def _splitmix64(values):
+    values = values + np.uint64(0x9E3779B97F4A7C15)
+    values = (values ^ (values >> np.uint64(30))) * np.uint64(0xBF58476D1CE4E5B9)
+    values = (values ^ (values >> np.uint64(27))) * np.uint64(0x94D049BB133111EB)
+    return values ^ (values >> np.uint64(31))
+
+
+def _knot_value(seed, i, j):
+    """A fixed complex Gaussian CN(0, 1) for every integer grid point (i, j)."""
+    with np.errstate(over="ignore"):
+        key = (np.uint64(seed) * _HASH_MULTIPLIERS[0]
+               ^ np.asarray(i).astype(np.int64).astype(np.uint64) * _HASH_MULTIPLIERS[1]
+               ^ np.asarray(j).astype(np.int64).astype(np.uint64) * _HASH_MULTIPLIERS[2])
+        first = _splitmix64(key)
+        second = _splitmix64(first)
+    to_unit = 1.0 / 2.0 ** 64
+    u1 = (first.astype(np.float64) + 0.5) * to_unit
+    u2 = second.astype(np.float64) * to_unit
+    return np.sqrt(-np.log(u1)) * np.exp(2j * np.pi * u2)        # |.|^2 ~ Exp(1)
+
+
+def _smooth_random_field(seed, azimuth_rad, elevation_rad, cell_rad):
+    """CN(0, 1) field over aspect angles, decorrelating every cell_rad, wrapped in azimuth."""
+    num_azimuth_cells = max(1, int(round(2 * np.pi / cell_rad)))
+    azimuth_cells = np.mod(azimuth_rad, 2 * np.pi) / (2 * np.pi) * num_azimuth_cells
+    elevation_cells = elevation_rad / cell_rad
+    i0, j0 = np.floor(azimuth_cells), np.floor(elevation_cells)
+    u, v = azimuth_cells - i0, elevation_cells - j0
+    # weights with w0^2 + w1^2 = 1 per axis keep the field CN(0, 1) everywhere
+    weights_i = (np.cos(0.5 * np.pi * u), np.sin(0.5 * np.pi * u))
+    weights_j = (np.cos(0.5 * np.pi * v), np.sin(0.5 * np.pi * v))
+    field = np.zeros(np.shape(azimuth_rad), dtype=complex)
+    for di in (0, 1):
+        for dj in (0, 1):
+            field += (weights_i[di] * weights_j[dj]
+                      * _knot_value(seed, np.mod(i0 + di, num_azimuth_cells), j0 + dj))
+    return field
+
+
+def aspect_fluctuation(azimuth_rad, elevation_rad, wavelength_m, size_m, model, seed):
+    """Complex RCS factor (mean power 1) for a target seen from these aspect angles.
+
+    azimuth/elevation: direction of the radar in the target's own frame.
+    """
+    if model == "swerling0":
+        return np.ones(np.shape(azimuth_rad), dtype=complex)
+    cell_rad = wavelength_m / (2.0 * max(size_m, 1e-3))
+    first = _smooth_random_field(seed, azimuth_rad, elevation_rad, cell_rad)
+    if model == "swerling1":
+        return first
+    if model == "swerling3":       # power ~ chi-square with 4 degrees of freedom
+        second = _smooth_random_field(seed + 7919, azimuth_rad, elevation_rad, cell_rad)
+        power = 0.5 * (np.abs(first) ** 2 + np.abs(second) ** 2)
+        return np.sqrt(power) * np.exp(1j * np.angle(first))
+    raise ValueError(f"unknown RCS model {model!r}")
+
+
 @dataclass
 class ScattererModel:
     """Scatterers of a target over time.
@@ -117,6 +196,7 @@ class Target:
     blade_length_m: float = 0.12    # rotor blade length, or wing half-span
     flapping_fraction: float = 1.0  # birds: share of each cycle spent flapping (rest = gliding)
     rotor_speed_jitter: float = -1.0  # rotor speed wander (fraction); -1 = default for the kind
+    rcs_model: str = "auto"         # RCS fluctuation: one of RCS_MODELS
     color: tuple = field(default=(255, 196, 0))
     motion_start_time_s: float = 0.0  # simulation time at which the motion starts from the start point
 
@@ -337,6 +417,43 @@ class Target:
         """Scatterer centres (S, T, 3) [m] and the RCS of each scatterer (S,) [m^2]."""
         model = self.scatterer_model(times_s)
         return model.positions_m, model.rcs_m2
+
+    # ----------------------------------------------------------- fluctuation
+    def resolved_rcs_model(self) -> str:
+        if self.rcs_model != "auto":
+            return self.rcs_model
+        return DEFAULT_RCS_MODEL.get(self.kind, "swerling1")
+
+    def fluctuation(self, times_s, wavelength_m) -> np.ndarray:
+        """Complex RCS factor (groups, T) of every rigid part, mean power 1.
+
+        It depends on the direction the radar sees the target from, so it changes as the
+        target moves, turns or wobbles, and stays constant for a still target.
+        """
+        model = self.resolved_rcs_model()
+        num_groups = BIRDS_PER_FLOCK if self.kind == "flock" else 1
+        body_centre, heading, _ = self.body_state(times_s)
+        if model == "swerling0":
+            return np.ones((num_groups, body_centre.shape[0]), dtype=complex)
+        t = np.atleast_1d(np.asarray(times_s, dtype=float)) - self.motion_start_time_s
+        to_radar = -body_centre / np.maximum(np.linalg.norm(body_centre, axis=-1,
+                                                            keepdims=True), 1e-6)
+        along = np.einsum("ti,ti->t", to_radar, _forward_unit_vector(heading))
+        across = np.einsum("ti,ti->t", to_radar, _left_unit_vector(heading))
+        azimuth = np.arctan2(across, along)
+        elevation = np.arcsin(np.clip(to_radar[:, 2], -1.0, 1.0))
+        wobble_rad = np.radians(ASPECT_WOBBLE_DEG.get(self.kind, 0.0))
+        size_m = TARGET_SIZE_M.get(self.kind, 1.0)
+        base_seed = zlib.crc32(self.name.encode("utf-8"))
+        factors = []
+        for group in range(num_groups):
+            phase = 2.1 * group
+            wobble_az = wobble_rad * np.sin(2 * np.pi * WOBBLE_TONES_HZ[0] * t + phase)
+            wobble_el = wobble_rad * np.cos(2 * np.pi * WOBBLE_TONES_HZ[1] * t + 1.7 * phase)
+            factors.append(aspect_fluctuation(azimuth + wobble_az, elevation + wobble_el,
+                                              wavelength_m, size_m, model,
+                                              seed=base_seed + 104729 * group))
+        return np.stack(factors, axis=0)
 
     def total_rcs_m2(self) -> float:
         return float(self.scatterers(np.array([self.motion_start_time_s]))[1].sum())

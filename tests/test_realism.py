@@ -7,6 +7,7 @@ import numpy as np
 from radar_sim import RadarSimulator, Target
 from radar_sim.datasheet import EXAMPLE_SPECS, spec_to_params
 from radar_sim.simulator import segment_weight
+from radar_sim.targets import aspect_fluctuation
 from radar_sim.targets import _rotor_angle, make_preset
 
 WAVELENGTH_77GHZ_M = 299_792_458.0 / 77e9
@@ -76,3 +77,80 @@ def test_helicopter_and_turbine_add_little_frame_time():
     empty = _frame_seconds(radar, [])
     busy = _frame_seconds(radar, [make_preset("helicopter"), make_preset("turbine", 1)])
     assert busy - empty < 0.2
+
+
+# ------------------------------------------------------- fluctuation (task 2)
+def _sample_aspects(model, count=40000, seed=3):
+    rng = np.random.default_rng(seed)
+    azimuth = rng.uniform(-np.pi, np.pi, count)
+    elevation = rng.uniform(-0.5, 0.5, count)
+    return aspect_fluctuation(azimuth, elevation, WAVELENGTH_77GHZ_M, 0.4, model, seed=17)
+
+
+def test_swerling1_fluctuation_has_exponential_power():
+    power = np.abs(_sample_aspects("swerling1")) ** 2
+    assert abs(power.mean() - 1.0) < 0.1
+    assert abs(np.mean(power < 0.1) - 0.095) < 0.03
+
+
+def test_swerling3_fluctuation_has_chi_square_4_power():
+    power = np.abs(_sample_aspects("swerling3")) ** 2
+    assert abs(power.mean() - 1.0) < 0.1
+    assert abs(np.mean(power < 0.1) - 0.0175) < 0.015
+
+
+def test_swerling0_does_not_fluctuate():
+    assert np.allclose(_sample_aspects("swerling0"), 1.0)
+
+
+def test_fluctuation_decorrelates_with_aspect_but_is_smooth():
+    cell_rad = WAVELENGTH_77GHZ_M / (2 * 0.4)
+    seeds = np.arange(2000)
+    def field(azimuth):
+        return np.array([aspect_fluctuation(np.array([azimuth]), np.array([0.0]),
+                                            WAVELENGTH_77GHZ_M, 0.4, "swerling1", seed=s)[0]
+                         for s in seeds])
+    reference = field(0.3)
+    far = field(0.3 + 5 * cell_rad)
+    near = field(0.3 + 0.05 * cell_rad)
+    def correlation(a, b):
+        return abs(np.mean(a * np.conj(b))) / np.sqrt(np.mean(abs(a) ** 2) * np.mean(abs(b) ** 2))
+    assert correlation(reference, far) < 0.1
+    assert correlation(reference, near) > 0.95
+
+
+def test_static_target_does_not_twinkle():
+    times = np.linspace(0.0, 2.0, 200)
+    turbine = make_preset("turbine")
+    assert turbine.resolved_rcs_model() == "swerling3"
+    factors = turbine.fluctuation(times, WAVELENGTH_77GHZ_M)
+    assert np.allclose(factors, factors[:, :1])
+    point = make_preset("point")
+    assert point.resolved_rcs_model() == "swerling0"
+    assert np.allclose(point.fluctuation(times, WAVELENGTH_77GHZ_M), 1.0)
+
+
+def test_hovering_drone_wobble_makes_it_fluctuate():
+    drone = make_preset("drone").copy(motion="static", speed_mps=0.0)
+    factors = drone.fluctuation(np.linspace(0.0, 5.0, 500), WAVELENGTH_77GHZ_M)
+    assert factors.shape == (1, 500)
+    assert np.std(np.abs(factors)) > 0.2
+
+
+def test_each_bird_of_a_flock_fluctuates_on_its_own():
+    flock = make_preset("flock")
+    factors = flock.fluctuation(np.linspace(0.0, 1.0, 50), WAVELENGTH_77GHZ_M)
+    assert factors.shape[0] == 5
+    assert not np.allclose(factors[0], factors[1])
+
+
+def test_simulator_fluctuation_switch():
+    target = make_preset("drone").copy(motion="static", speed_mps=0.0)
+    simulator = RadarSimulator(None, [target], seed=0)
+    simulator.clutter_enabled = simulator.noise_enabled = False
+    peaks = []
+    for enabled in (True, False):
+        simulator.fluctuation_enabled = enabled
+        peaks.append([simulator.step(t).range_doppler_db.max() for t in np.arange(0, 3, 0.25)])
+    assert np.ptp(peaks[0]) > 2.0              # dB: it fluctuates with the switch on
+    assert np.ptp(peaks[1]) < np.ptp(peaks[0])

@@ -189,6 +189,7 @@ class RadarSimulator:
         self.noise_enabled = True
         self.clutter_enabled = True
         self.mti_enabled = False                  # static clutter removal
+        self.fluctuation_enabled = True           # aspect-dependent RCS (Swerling models)
         self.cfar_enabled = True
         self.cfar_threshold_db = 13.0
         self.spectrogram_gate_mode = "target"     # "target" (follow selected target) or "all"
@@ -289,8 +290,13 @@ class RadarSimulator:
             model = target.scatterer_model(times_s)
             positions.append(model.positions_m)
             rcs.append(model.rcs_m2)
-            factors.append(segment_weight(model.positions_m, model.half_vectors_m,
-                                          self.params.wavelength_m))
+            factor = segment_weight(model.positions_m, model.half_vectors_m,
+                                    self.params.wavelength_m).astype(complex)
+            if self.fluctuation_enabled:
+                fluctuating = model.groups >= 0
+                group_factors = target.fluctuation(times_s, self.params.wavelength_m)
+                factor[fluctuating] *= group_factors[model.groups[fluctuating]]
+            factors.append(factor)
         if not positions:
             num_times = np.size(times_s)
             return np.zeros((0, num_times, 3)), np.zeros(0), np.zeros((0, num_times))
