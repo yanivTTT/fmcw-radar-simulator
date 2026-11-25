@@ -165,8 +165,23 @@ spectrogram's range gate moves to another target.
   frame, with the STFT inside one burst. Untick **Real frame timing** for an idealised
   radar that chirps continuously.
 
-Every effect has a switch in the **Simulation** panel, so you can see what each one
-changes. For the math, explained from zero, see `docs/math_for_beginners.md`.
+- The radar is mounted at a height above flat ground (default 1 m). The ground reflects
+  (two-ray multipath with Fresnel reflection and roughness: asphalt, grass, dry soil,
+  water). Every patch of ground echoes a little (constant-gamma clutter), and bushes and
+  trees move in the wind (Billingsley model).
+- The receiver behaves like a low-cost chip: IF high-pass filter, Tx→Rx leakage, DC
+  offset (removed by standard DC removal), I/Q imbalance (mirror ghosts about 32 dB
+  down), oscillator phase noise (skirts around big far reflectors) and a 12-bit ADC that
+  clips.
+- **Targets ▸ Add ▸ Real-world objects** offers trucks, cyclists, runners, consumer and
+  large drones, pigeons, crows, seagulls, starlings and a calibration corner reflector,
+  with typical published values.
+- `radar_sim/validation.py` runs real recordings (Ancortek `.dat` files, as in the
+  University of Glasgow human-activity dataset) and the simulator through the same
+  micro-Doppler processing, and compares the signatures.
+
+Every effect has a switch in the **Simulation** and **Installation & ground** panels, so
+you can see what each one changes. For the math, explained from zero, see `docs/math_for_beginners.md`.
 
 ## Things to try
 
