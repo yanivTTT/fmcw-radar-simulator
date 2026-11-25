@@ -25,7 +25,7 @@ import numpy as np
 
 from .config import RadarParams
 from .detection import threshold_for_pfa
-from .environment import GROUND_TYPES, multipath_paths
+from .environment import GROUND_TYPES, VegetationModel, distributed_clutter, multipath_paths
 from .targets import Target
 
 _TINY = 1e-12                  # keeps log10 away from zero
@@ -215,6 +215,11 @@ class RadarSimulator:
         self.multipath_enabled = True             # ground bounce (two-ray)
         self.ground_type = 'asphalt'              # key of environment.GROUND_TYPES
         self.polarisation = 'horizontal'
+        self.ground_clutter_enabled = True        # distributed ground clutter (constant gamma)
+        self.vegetation_enabled = True            # bushes and trees moving in the wind
+        self.wind_speed_mps = 5.0
+        self.vegetation_count = 150
+        self._environment_cache = (None, None)
         self.cfar_enabled = True
         self.cfar_false_alarm_rate = 1e-6         # chance that noise alone crosses the threshold
         self.spectrogram_gate_mode = "target"     # "target" (follow selected target) or "all"
@@ -339,6 +344,45 @@ class RadarSimulator:
         """Ground-frame positions (z = height above ground) -> relative to the radar."""
         return positions_m - np.array([0.0, 0.0, self.params.radar_height_m])
 
+    def _environment(self):
+        """Static clutter (ground frame positions, RCS) and the vegetation model (or None).
+
+        Rebuilt only when something it depends on changes.
+        """
+        radar = self.params
+        key = (self.ground_type, self.ground_clutter_enabled, self.vegetation_enabled,
+               self.wind_speed_mps, self.vegetation_count, radar.radar_height_m,
+               radar.max_range_m, radar.range_resolution_m, radar.azimuth_beamwidth_deg,
+               radar.num_rx_channels, radar.carrier_freq_hz)
+        if self._environment_cache[0] != key:
+            positions, rcs = [self.clutter_positions_m], [self.clutter_rcs_m2]
+            ground = GROUND_TYPES.get(self.ground_type, GROUND_TYPES["off"])
+            if self.ground_clutter_enabled and self.ground_type != "off":
+                patches = distributed_clutter(radar, ground)
+                positions.append(patches.positions_m)
+                rcs.append(patches.rcs_m2)
+            vegetation = None
+            if self.vegetation_enabled and self.vegetation_count > 0:
+                vegetation = VegetationModel.create(radar, self.vegetation_count,
+                                                    wind_speed_mps=self.wind_speed_mps)
+                positions.append(vegetation.positions_m)                 # steady (dc) part
+                rcs.append(vegetation.rcs_m2 * vegetation.dc_fraction)
+            self._environment_cache = (key, (np.concatenate(positions), np.concatenate(rcs),
+                                             vegetation))
+            self._clutter_cache = None
+        return self._environment_cache[1]
+
+    def _vegetation_spectra(self, times_s):
+        """Range spectra of the moving part of the vegetation (or None)."""
+        vegetation = self._environment()[2]
+        if vegetation is None:
+            return None
+        positions = np.broadcast_to(self.to_radar_frame(vegetation.positions_m)[:, None, :],
+                                    (vegetation.rcs_m2.size, times_s.size, 3))
+        return self._synthesize_range_spectra(
+            positions, vegetation.rcs_m2,
+            vegetation.moving_factors(times_s, self.params.wavelength_m))
+
     def _echo_paths(self, positions_m, rcs_m2, factors=None) -> EchoPaths:
         """Echo paths for scatterers at radar-frame positions (S, T, 3).
 
@@ -402,12 +446,17 @@ class RadarSimulator:
             if_samples += target_if
         if self.clutter_enabled:
             # static returns are identical on every chirp: synthesise once, broadcast
+            static_positions, static_rcs, _ = self._environment()
             if self._clutter_cache is None:
-                clutter_positions = self.to_radar_frame(self.clutter_positions_m)[:, None, :]
+                clutter_positions = self.to_radar_frame(static_positions)[:, None, :]
                 self._clutter_cache = self._synthesize_range_spectra(clutter_positions,
-                                                                     self.clutter_rcs_m2)
+                                                                     static_rcs)
             range_cube += self._clutter_cache[0]
             if_samples += self._clutter_cache[1]
+            vegetation = self._vegetation_spectra(chirp_start_times_s)
+            if vegetation is not None:
+                range_cube += vegetation[0]
+                if_samples += vegetation[1]
         if self.noise_enabled:
             # unit-power white noise per ADC sample -> variance sum(w^2) per range bin
             noise = self.random.standard_normal(2 * num_rx * num_chirps * num_samples,
@@ -447,22 +496,23 @@ class RadarSimulator:
                                                       self.rx_channel_index))  # (S, K)
         beat_freq_in_bins = mid_range_m / radar.range_resolution_m             # = f_beat N / Fs
 
-        # work in (range bin, chirp, rx) layout so each scatterer writes contiguous rows
-        spectra = np.zeros((num_samples, num_chirps, num_rx), dtype=np.complex64)
-        peak_bin = np.round(beat_freq_in_bins).astype(int)
-        kernel_bins = peak_bin[:, None] + self.kernel_bin_offsets[None, :]    # (S, B)
-        kernel_values = _hann_window_dft(beat_freq_in_bins[:, None] - kernel_bins,
-                                         num_samples).astype(np.complex64)     # (S, B)
-        kernel_bins %= num_samples
-        chirp_antenna_coeff = (chirp_phasor[:, :, None]
-                               * antenna_phasor[:, None, :]).astype(np.complex64)  # (S, M, K)
         # skip scatterers whose whole-frame return would sit > 30 dB under the noise floor
         # (e.g. blade segments that do not flash during this frame)
         frame_energy = np.sum(_power(chirp_phasor), axis=1) * num_samples
-        audible = within_max_range & (frame_energy > NEGLIGIBLE_ENERGY)
-        for s in np.nonzero(audible)[0]:
-            spectra[kernel_bins[s]] += (kernel_values[s][:, None, None]
-                                        * chirp_antenna_coeff[s][None])
+        audible = np.nonzero(within_max_range & (frame_energy > NEGLIGIBLE_ENERGY))[0]
+        peak_bin = np.round(beat_freq_in_bins[audible]).astype(int)
+        kernel_bins = peak_bin[:, None] + self.kernel_bin_offsets[None, :]    # (S, B)
+        kernel_values = _hann_window_dft(beat_freq_in_bins[audible, None] - kernel_bins,
+                                         num_samples).astype(np.complex64)     # (S, B)
+        # every scatterer's windowed tone as a row of a (S, N) matrix (B non-zeros per row);
+        # then the whole frame is one matrix product: (N, S) @ (S, M K)
+        kernel_matrix = np.zeros((audible.size, num_samples), dtype=np.complex64)
+        np.add.at(kernel_matrix, (np.repeat(np.arange(audible.size), kernel_bins.shape[1]),
+                                  (kernel_bins % num_samples).ravel()), kernel_values.ravel())
+        chirp_antenna_coeff = (chirp_phasor[audible, :, None]
+                               * antenna_phasor[audible, None, :]).astype(np.complex64)  # (S, M, K)
+        spectra = (kernel_matrix.T @ chirp_antenna_coeff.reshape(audible.size, -1)
+                   ).reshape(num_samples, num_chirps, num_rx)
         spectra = spectra.transpose(2, 1, 0)                                   # -> (K, M, N)
 
         # raw IF samples of rx 0, chirp 0 (for the "IF signal" tab)
@@ -589,9 +639,17 @@ class RadarSimulator:
                             axis=0)
         if self.clutter_enabled:
             # static scatterers: a constant complex value, only the gate varies in time
-            clutter = self._echo_paths(self.to_radar_frame(self.clutter_positions_m)[:, None, :],
-                                       self.clutter_rcs_m2)
+            static_positions, static_rcs, vegetation = self._environment()
+            clutter = self._echo_paths(self.to_radar_frame(static_positions)[:, None, :],
+                                       static_rcs)
             clutter_range = clutter.range_m[:, 0]
+            if gated:                       # only clutter near the gate can get through it
+                near = ((clutter_range > gate_centre_m.min() - gate_half_width_m - GATE_MARGIN_M)
+                        & (clutter_range < gate_centre_m.max() + gate_half_width_m
+                           + GATE_MARGIN_M))
+                clutter = EchoPaths(clutter.range_m[near], clutter.amplitude[near],
+                                    clutter.direction_cosine[near], clutter.phasor[near])
+                clutter_range = clutter_range[near]
             clutter_amplitude = clutter.amplitude * np.sqrt(radar.samples_per_chirp)
             clutter_amplitude = np.where(clutter_range < radar.max_range_m * 0.999,
                                          clutter_amplitude, 0.0)
@@ -601,6 +659,18 @@ class RadarSimulator:
                 signal = signal + clutter_value @ range_gate_weight(clutter_range[:, None])
             else:
                 signal = signal + np.full(num_new, clutter_value.sum())
+            if vegetation is not None:
+                positions = np.broadcast_to(
+                    self.to_radar_frame(vegetation.positions_m)[:, None, :],
+                    (vegetation.rcs_m2.size, num_new, 3))
+                leaves = self._echo_paths(positions, vegetation.rcs_m2,
+                                          vegetation.moving_factors(sample_times_s,
+                                                                    radar.wavelength_m))
+                leaf_amplitude = (leaves.amplitude[:, None] * np.sqrt(radar.samples_per_chirp)
+                                  * (leaves.range_m < radar.max_range_m * 0.999)
+                                  * range_gate_weight(leaves.range_m) * leaves.phasor)
+                signal = signal + np.sum(leaf_amplitude * np.exp(
+                    1j * 4 * np.pi * leaves.range_m / radar.wavelength_m), axis=0)
         if self.noise_enabled:
             signal = signal + (self.random.standard_normal(num_new)
                                + 1j * self.random.standard_normal(num_new)) * np.sqrt(0.5)

@@ -121,3 +121,60 @@ def test_ground_off_equals_no_multipath():
     off = _peak_db(simulator)
     simulator.multipath_enabled = False
     assert np.isclose(off, _peak_db(simulator), atol=1e-6)
+
+
+# ---------------------------------------------- clutter and vegetation (task 2)
+def test_clutter_power_follows_constant_gamma():
+    from radar_sim import RadarParams
+    from radar_sim.environment import distributed_clutter
+    radar = RadarParams(radar_height_m=3.0)
+    ground = GROUND_TYPES["grass"]
+    patches = distributed_clutter(radar, ground, seed=4)
+    assert 500 < patches.rcs_m2.size <= 3000
+    assert np.allclose(patches.positions_m[:, 2], 0.0)             # on the ground
+    expected = 10 ** (ground.gamma_db / 10) * np.sin(patches.grazing_rad) * patches.area_m2
+    ratio_db = 10 * np.log10(patches.rcs_m2.sum() / expected.sum())
+    assert abs(ratio_db) < 1.5
+
+
+def _doppler_spread_mps(wind_mps):
+    from radar_sim import RadarParams
+    from radar_sim.environment import VegetationModel
+    radar = RadarParams()
+    vegetation = VegetationModel.create(radar, count=60, seed=2, wind_speed_mps=wind_mps)
+    times = np.arange(0, 2.0, radar.chirp_duration_s)
+    factors = vegetation.moving_factors(times, radar.wavelength_m)      # (V, T)
+    spectrum = np.sum(np.abs(np.fft.fftshift(np.fft.fft(factors, axis=1), axes=1)) ** 2, axis=0)
+    velocity = (np.arange(times.size) - times.size // 2) / times.size \
+        / radar.chirp_duration_s * radar.wavelength_m / 2
+    order = np.argsort(np.abs(velocity))
+    cumulative = np.cumsum(spectrum[order]) / spectrum.sum()
+    return float(np.abs(velocity[order])[np.searchsorted(cumulative, 0.99)])
+
+
+def test_vegetation_spectrum_is_narrow_and_widens_with_wind():
+    calm, windy = _doppler_spread_mps(5.0), _doppler_spread_mps(15.0)
+    assert 0.2 < calm < 1.2
+    assert windy > calm
+
+
+def test_vegetation_dc_and_ac_split_follows_billingsley():
+    from radar_sim import RadarParams
+    from radar_sim.environment import billingsley_dc_to_ac_db
+    # 77 GHz, 5 m/s (11.2 mph): -15.5 log10(11.2) - 12.1 log10(77) + 63.2 = 24.1 dB
+    assert np.isclose(billingsley_dc_to_ac_db(5.0, 77e9), 24.1, atol=0.3)
+    assert billingsley_dc_to_ac_db(15.0, 77e9) < billingsley_dc_to_ac_db(5.0, 77e9)
+
+
+def test_mti_removes_static_clutter_but_not_vegetation():
+    from radar_sim import RadarParams, RadarSimulator
+    radar = RadarParams(chirps_per_frame=256)
+    simulator = RadarSimulator(radar, [], seed=0)
+    simulator.wind_speed_mps = 15.0
+    static = simulator.step(0.0).range_doppler_db
+    zero = radar.chirps_per_frame // 2
+    simulator.mti_enabled = True
+    moving = simulator.step(0.05).range_doppler_db
+    assert static[:, zero].max() - moving[:, zero].max() > 20.0
+    near_zero = np.r_[zero - 4:zero - 1, zero + 2:zero + 5]
+    assert moving[:, near_zero].max() > 10.0                       # leaves still visible

@@ -97,3 +97,99 @@ def multipath_paths(positions_m, radar_height_m: float, ground: GroundType,
         weight=np.stack([np.ones_like(gamma), 2.0 * gamma, gamma ** 2]),
         elevation_tx_rad=np.stack([direct_elevation, direct_elevation, image_elevation]),
         elevation_rx_rad=np.stack([direct_elevation, image_elevation, image_elevation]))
+
+
+# ------------------------------------------------------------ ground clutter
+MAX_CLUTTER_PATCHES = 3000
+
+
+@dataclass
+class ClutterPatches:
+    """Distributed ground clutter: one scatterer per patch of ground (ground frame, z = 0)."""
+    positions_m: np.ndarray    # (C, 3)
+    rcs_m2: np.ndarray         # (C,)
+    area_m2: np.ndarray        # (C,)
+    grazing_rad: np.ndarray    # (C,)
+
+
+def distributed_clutter(radar, ground: GroundType, seed: int = 7) -> ClutterPatches:
+    """Ground clutter with the constant-gamma model: sigma0 = gamma * sin(grazing angle).
+
+    The ground inside the beam (plus a margin) is cut into patches one range cell deep.
+    Each patch's RCS is sigma0 x area x a random Exp(1) factor (Rayleigh amplitude):
+    many small reflectors in one patch add up with random phases.
+    """
+    rng = np.random.default_rng(seed)
+    height = max(radar.radar_height_m, 0.0)
+    depth = radar.range_resolution_m
+    near = max(2.0 * depth, 1.0)
+    ranges = np.arange(near, radar.max_range_m * 0.98, depth)
+    half_width = np.radians(min(0.6 * radar.azimuth_beamwidth_deg, 85.0))
+    cell = np.radians(min(np.degrees(2.0 / max(radar.num_rx_channels, 1)) / 2.0, 5.0))
+    while ranges.size * max(1, int(np.ceil(2 * half_width / cell))) > MAX_CLUTTER_PATCHES:
+        cell *= 1.25                                           # coarser patches for big scenes
+    azimuths = np.arange(-half_width + cell / 2, half_width, cell)
+    grid_range, grid_azimuth = np.meshgrid(ranges, azimuths, indexing="ij")
+    grid_range = grid_range.ravel() + rng.uniform(-0.5, 0.5, grid_range.size) * depth
+    grid_azimuth = grid_azimuth.ravel() + rng.uniform(-0.5, 0.5, grid_azimuth.size) * cell
+    area = grid_range * cell * depth
+    grazing = np.arctan2(height, grid_range)
+    mean_rcs = 10 ** (ground.gamma_db / 10) * np.sin(grazing) * area
+    positions = np.stack([grid_range * np.sin(grid_azimuth), grid_range * np.cos(grid_azimuth),
+                          np.zeros_like(grid_range)], axis=1)
+    return ClutterPatches(positions, mean_rcs * rng.exponential(1.0, mean_rcs.size), area,
+                          grazing)
+
+
+# ---------------------------------------------------------------- vegetation
+def billingsley_dc_to_ac_db(wind_speed_mps: float, carrier_freq_hz: float) -> float:
+    """Billingsley (MIT Lincoln Lab) windblown-clutter dc/ac power ratio, dB:
+    r = -15.5 log10(wind in mph) - 12.1 log10(f in GHz) + 63.2."""
+    wind_mph = max(wind_speed_mps, 0.1) * 2.23694
+    return float(-15.5 * np.log10(wind_mph) - 12.1 * np.log10(carrier_freq_hz / 1e9) + 63.2)
+
+
+def billingsley_velocity_scale_mps(wind_speed_mps: float) -> float:
+    """1/beta of the exponential Doppler spectrum (beta/2) exp(-beta |v|), m/s:
+    1/beta = 0.1048 (log10(wind in mph) + 0.4147)."""
+    wind_mph = max(wind_speed_mps, 0.1) * 2.23694
+    return float(max(0.1048 * (np.log10(wind_mph) + 0.4147), 0.005))
+
+
+@dataclass
+class VegetationModel:
+    """Bushes and trees: a steady (dc) part plus leaves and branches moving in the wind.
+
+    The moving (ac) part of each scatterer is a sum of Doppler tones whose speeds follow
+    Billingsley's exponential spectrum, so its Doppler spectrum is the measured one.
+    """
+    positions_m: np.ndarray     # (V, 3) ground frame
+    rcs_m2: np.ndarray          # (V,) total mean RCS
+    dc_fraction: float          # share of the power that does not move
+    tone_speeds_mps: np.ndarray  # (V, n)
+    tone_phases: np.ndarray      # (V, n)
+
+    @classmethod
+    def create(cls, radar, count=150, seed=9, wind_speed_mps=5.0, mean_rcs_dbsm=0.0,
+               tones=12):
+        rng = np.random.default_rng(seed)
+        half_width = np.radians(min(0.6 * radar.azimuth_beamwidth_deg, 85.0))
+        ranges = rng.uniform(min(8.0, 0.2 * radar.max_range_m), radar.max_range_m * 0.95, count)
+        azimuths = rng.uniform(-half_width, half_width, count)
+        heights = rng.uniform(0.5, 3.0, count)
+        positions = np.stack([ranges * np.sin(azimuths), ranges * np.cos(azimuths), heights],
+                             axis=1)
+        dc_to_ac = 10 ** (billingsley_dc_to_ac_db(wind_speed_mps, radar.carrier_freq_hz) / 10)
+        scale = billingsley_velocity_scale_mps(wind_speed_mps)
+        speeds = rng.laplace(0.0, scale, (count, tones))
+        return cls(positions, 10 ** (mean_rcs_dbsm / 10) * rng.exponential(1.0, count),
+                   dc_to_ac / (1.0 + dc_to_ac), speeds, rng.uniform(0, 2 * np.pi, (count, tones)))
+
+    def moving_factors(self, times_s, wavelength_m):
+        """Complex amplitude factor (V, T) of the moving part (mean power = ac share)."""
+        times_s = np.atleast_1d(np.asarray(times_s, dtype=float))
+        doppler_hz = 2.0 * self.tone_speeds_mps / wavelength_m               # (V, n)
+        phase = (2 * np.pi * doppler_hz[:, :, None] * times_s[None, None, :]
+                 + self.tone_phases[:, :, None])
+        tones = self.tone_speeds_mps.shape[1]
+        return np.sqrt((1.0 - self.dc_fraction) / tones) * np.exp(1j * phase).sum(axis=1)

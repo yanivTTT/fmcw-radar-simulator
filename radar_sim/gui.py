@@ -551,6 +551,22 @@ class RadarWindow(QtWidgets.QMainWindow):
         self.multipath_checkbox.setChecked(self.simulator.multipath_enabled)
         self.multipath_checkbox.toggled.connect(self._on_environment_changed)
         form.addRow(self.multipath_checkbox)
+        self.ground_clutter_checkbox = QtWidgets.QCheckBox("Ground clutter (spread out)")
+        self.ground_clutter_checkbox.setToolTip(
+            "Every patch of ground reflects a little (constant-gamma model).")
+        self.ground_clutter_checkbox.setChecked(self.simulator.ground_clutter_enabled)
+        self.ground_clutter_checkbox.toggled.connect(self._on_environment_changed)
+        form.addRow(self.ground_clutter_checkbox)
+        self.vegetation_checkbox = QtWidgets.QCheckBox("Bushes and trees moving in the wind")
+        self.vegetation_checkbox.setToolTip(
+            "Leaves and branches give a narrow Doppler spread around 0 m/s that clutter "
+            "removal (MTI) cannot fully remove (Billingsley model).")
+        self.vegetation_checkbox.setChecked(self.simulator.vegetation_enabled)
+        self.vegetation_checkbox.toggled.connect(self._on_environment_changed)
+        form.addRow(self.vegetation_checkbox)
+        self.wind_spin = _float_spin(self.simulator.wind_speed_mps, 0.0, 30.0, 1.0, 1, " m/s")
+        self.wind_spin.valueChanged.connect(self._on_environment_changed)
+        form.addRow("Wind", self.wind_spin)
         return box
 
     def _apply_environment(self, radar):
@@ -563,6 +579,9 @@ class RadarWindow(QtWidgets.QMainWindow):
             self.simulator.ground_type = self.ground_combo.currentData()
             self.simulator.polarisation = self.polarisation_combo.currentData()
             self.simulator.multipath_enabled = self.multipath_checkbox.isChecked()
+            self.simulator.ground_clutter_enabled = self.ground_clutter_checkbox.isChecked()
+            self.simulator.vegetation_enabled = self.vegetation_checkbox.isChecked()
+            self.simulator.wind_speed_mps = float(self.wind_spin.value())
         return radar
 
     def _on_environment_changed(self):
