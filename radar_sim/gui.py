@@ -15,6 +15,7 @@ from .config import RadarParams
 from .environment import GROUND_TYPES, POLARISATIONS
 from .datasheet import (DETECTION_PD, EXAMPLE_SPECS, FALSE_ALARM_RATE, GOOD, MARGINAL, NA,
                         POOR, RadarSpec, detection_range_m, evaluate, params_to_spec, spec_to_params)
+from .compare_view import RecordingCompareView
 from .simulator import RadarSimulator
 from .targets import (KIND_LABELS, KINDS, LIBRARY, MOTION_LABELS, MOTIONS, RCS_MODEL_LABELS, RCS_MODELS,
                       SCENARIOS, TARGET_COLORS, Target, default_scenario, make_preset,
@@ -92,6 +93,7 @@ TARGET_FIELDS = [
     ("blade_length_m", "Blade length", 0.01, 100.0, 0.01, 2, " m"),
     ("flapping_fraction", "Time spent flapping", 0.05, 1.0, 0.05, 2, ""),
     ("rotor_count", "Rotors", 1.0, 8.0, 1.0, 0, ""),
+    ("limb_rcs_scale", "Limb echo strength", 0.0, 2.0, 0.01, 2, " ×"),
 ]
 # changing any of these restarts the target's motion from its start point
 MOTION_FIELDS = ("start_x_m", "start_y_m", "altitude_m", "speed_mps", "heading_deg",
@@ -389,6 +391,8 @@ class RadarWindow(QtWidgets.QMainWindow):
         self.main_tabs = QtWidgets.QTabWidget()
         self.main_tabs.addTab(self._build_live_view(), "Live simulation")
         self.main_tabs.addTab(self._build_compare_view(), "Will it work for me?  (compare radars)")
+        self.recording_view = RecordingCompareView()
+        self.main_tabs.addTab(self.recording_view, "Real vs simulated  (recordings)")
         self.main_tabs.currentChanged.connect(self._on_main_tab_changed)
         splitter.addWidget(self.main_tabs)
         splitter.setStretchFactor(1, 1)
@@ -1114,6 +1118,7 @@ class RadarWindow(QtWidgets.QMainWindow):
             "blade_length_m": has_rotor,
             "flapping_fraction": target.kind in ("bird", "flock"),
             "rotor_count": target.kind == "drone",
+            "limb_rcs_scale": target.kind == "pedestrian",
         }
         for attr, spin in self.target_spins.items():
             self.target_form.setRowVisible(spin, row_visible.get(attr, True))
@@ -1607,6 +1612,8 @@ class RadarWindow(QtWidgets.QMainWindow):
         for colorbar in (self.range_doppler_colorbar, self.range_azimuth_colorbar,
                          self.spectrogram_colorbar, self.range_time_colorbar):
             colorbar.setColorMap(self.color_map)
+        if hasattr(self, "recording_view"):
+            self.recording_view.set_color_map(name)
 
     def _update_snr_budget_curves(self):
         if not hasattr(self, "snr_budget_plot"):

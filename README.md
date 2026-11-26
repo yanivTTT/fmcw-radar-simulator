@@ -106,6 +106,33 @@ point. Click a target to select it.
 
 All maps are in **dB above the thermal noise floor**.
 
+## Real vs simulated (recordings tab)
+
+The third main tab compares a **real radar recording** with the simulator, the way
+people compare photos from different phones:
+
+1. **Open recording…** loads an Ancortek `.dat` file. The University of Glasgow
+   "Radar signatures of human activities" dataset (CC BY 4.0, DOI
+   10.5525/gla.researchdata.848) has walking files named `1P<person>A01R<n>.dat`;
+   put them in `data/glasgow/walking` (git-ignored).
+2. The simulator measures where and how fast the person walks, simulates the same walk
+   on the same radar (5.8 GHz, 400 MHz, 1 ms chirps), and runs both through identical
+   processing.
+3. Choose a view:
+   * **Side by side:** zoom and pan are linked.
+   * **Swipe:** drag the white line to wipe between real (left) and simulated (right).
+   * **Difference:** simulated minus real; red means the simulation is too strong there,
+     blue means it is too weak.
+4. The table compares body speed, fastest limbs, step rate and Doppler spread. The plot
+   overlays the average Doppler profiles.
+
+**Simulated limb echo** sets how strongly arms and legs echo. 0.03 fits the six Glasgow
+recordings at 5.8 GHz best (limbs are only ~2 wavelengths wide there). Every person in
+the simulator has the same "Limb echo strength" setting (default 1.0).
+
+From the command line: `.venv\Scripts\python.exe tools\compare_glasgow.py data\glasgow\walking\*.dat`
+prints the same numbers for many files and saves side-by-side images.
+
 ## wav2vec2 representation (optional, on demand)
 
 The **Analyse with wav2vec2…** button (in *Spectrogram & display*) runs
