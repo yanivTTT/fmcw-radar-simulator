@@ -339,12 +339,14 @@ class RadarSimulator:
             target_indices = range(len(self.targets))
         for index in target_indices:
             target = self.targets[index]
-            model = target.scatterer_model(times_s)
+            model = target.scatterer_model(times_s, self.params.radar_height_m)
             model.positions_m = self.to_radar_frame(model.positions_m)
             positions.append(model.positions_m)
             rcs.append(model.rcs_m2)
             factor = segment_weight(model.positions_m, model.half_vectors_m,
                                     self.params.wavelength_m).astype(complex)
+            if model.rcs_scale is not None:          # aspect-dependent body segments
+                factor *= np.sqrt(model.rcs_scale)
             if self.fluctuation_enabled:
                 fluctuating = model.groups >= 0
                 group_factors = target.fluctuation(times_s, self.params.wavelength_m,

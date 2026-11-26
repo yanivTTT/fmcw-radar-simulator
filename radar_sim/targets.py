@@ -16,6 +16,8 @@ from dataclasses import dataclass, field, replace
 
 import numpy as np
 
+from . import human
+
 KINDS = ["point", "car", "truck", "cyclist", "pedestrian", "drone", "fixed_wing", "helicopter",
          "bird", "flock", "turbine"]
 MOTIONS = ["static", "linear", "back_and_forth", "circular", "recorded"]
@@ -187,11 +189,14 @@ class ScattererModel:
                     the blade's peak-flash RCS when it lies across the beam.
     half_vectors_m: (S, T, 3) half of each segment (centre to one end); zero for points
     groups:         (S,) rigid part that fluctuates together (-1 = no RCS fluctuation)
+    rcs_scale:      (S, T) echo-strength factor that changes with the viewing angle
+                    (ellipsoid body segments), or None for constant
     """
     positions_m: np.ndarray
     rcs_m2: np.ndarray
     half_vectors_m: np.ndarray
     groups: np.ndarray
+    rcs_scale: np.ndarray = None
 
 
 @dataclass
@@ -214,6 +219,8 @@ class Target:
     rcs_model: str = "auto"         # RCS fluctuation: one of RCS_MODELS
     rotor_count: int = 4            # drones: number of rotors (4 quad, 6 hexa, 8 octo)
     limb_rcs_scale: float = 1.0     # people: echo strength of arms / legs relative to default
+    body_model: str = "full"        # people: "full" (14 ellipsoid segments) or "points" (8)
+    height_m: float = 1.78          # people: body height
     # motion "recorded": distance from the radar (m) at each time (s), e.g. measured from a
     # real recording; the target moves along the line from the radar through its start point
     track_times_s: tuple = ()
@@ -352,7 +359,7 @@ class Target:
             return float(self.rotor_speed_jitter)
         return DEFAULT_ROTOR_SPEED_JITTER.get(self.kind, 0.0)
 
-    def scatterer_model(self, times_s) -> ScattererModel:
+    def scatterer_model(self, times_s, radar_height_m: float = 0.0) -> ScattererModel:
         """All scatterers of this target: points plus rotor-blade line segments."""
         body_centre, heading, speed = self.body_state(times_s)
         t = np.atleast_1d(np.asarray(times_s, dtype=float)) - self.motion_start_time_s
@@ -365,6 +372,7 @@ class Target:
         rotor_seed = zlib.crc32(self.name.encode("utf-8"))
 
         body_offsets, body_rcs_share, body_groups = [], [], []     # offsets in the body frame
+        ellipsoids = []          # (scatterer index, bone direction (T,3) body frame, axes, trunk)
         segment_centres, segment_halves, segment_rcs_share = [], [], []   # world frame
 
         def add_point(along_m, across_m, up_m, rcs_share, group=0):
@@ -473,6 +481,28 @@ class Target:
                 add_point(0.25 + 0.05 * np.cos(crank + phase), side,
                           0.75 + 0.10 * np.sin(crank + phase), 0.04)                # knee
 
+        elif kind == "pedestrian" and self.body_model != "points":
+            # 14 ellipsoid segments moved by normal-gait joint angles (see human.py)
+            nominal = max(float(self.speed_mps), 0.0)
+            stride_length_m = (1.4 * np.sqrt(max(min(nominal, 2.0), 0.1) / 1.4)
+                               + 0.5 * max(nominal - 2.0, 0.0))
+            cycles = self.distance_travelled(times_s) / stride_length_m
+            walking = np.clip(speed / 0.3, 0.0, 1.0)        # stands upright when still
+            segments = human.body_segments(cycles, walking, self.height_m, stride_length_m)
+            reference = human.frontal_rcs({name: axes for name, (_, _, axes)
+                                           in segments.items()})
+            total = sum(reference.values())
+            limbs = max(float(self.limb_rcs_scale), 0.0)
+            surge_m = 0.0 if self.motion == "recorded" else 0.1 * stride_length_m / (4 * np.pi)
+            surge = surge_m * walking * np.sin(4 * np.pi * cycles)   # body surges each step
+            for name in human.SEGMENTS:
+                centre, direction, axes = segments[name]
+                share = reference[name] / total * (limbs if name in human.LIMBS else 1.0)
+                along = centre[:, 0] + (surge if name not in human.LIMBS else 0.0)
+                ellipsoids.append((len(body_offsets), direction, axes, reference[name],
+                                   name not in human.LIMBS))
+                add_point(along, centre[:, 1], centre[:, 2], share)
+
         elif kind == "pedestrian":
             # Gait: a stride (two steps) is 1.4 m when walking and grows when running. Each
             # foot stands still on the ground for the stance part of the cycle (60 % walking,
@@ -579,11 +609,32 @@ class Target:
             halves.append(np.stack(segment_halves, axis=0))
             shares += segment_rcs_share
             groups += [-1] * len(segment_centres)
+        positions_m = body_centre[None, :, :] + np.concatenate(positions, axis=0)
+        rcs_scale = None
+        if ellipsoids:
+            # echo strength of each ellipsoid seen from the radar, relative to the frontal view
+            rcs_scale = np.ones(positions_m.shape[:2])
+            radar = np.array([0.0, 0.0, radar_height_m])
+            for index, direction, axes, reference, trunk in ellipsoids:
+                line_of_sight = positions_m[index] - radar
+                line_of_sight /= np.maximum(np.linalg.norm(line_of_sight, axis=-1,
+                                                           keepdims=True), 1e-9)
+                if trunk:                    # axes: front-back, left-right, up
+                    local = np.stack([np.einsum("ti,ti->t", line_of_sight, forward),
+                                      np.einsum("ti,ti->t", line_of_sight, left),
+                                      line_of_sight[:, 2]], axis=-1)
+                else:                        # round limb: only the angle to the bone matters
+                    bone = (direction[:, :1] * forward + direction[:, 1:2] * left
+                            + direction[:, 2:3] * UP_UNIT_VECTOR)
+                    along_bone = np.clip(np.einsum("ti,ti->t", line_of_sight, bone), -1, 1)
+                    local = np.stack([np.sqrt(1 - along_bone ** 2), np.zeros_like(along_bone),
+                                      along_bone], axis=-1)
+                rcs_scale[index] = human.ellipsoid_rcs(local, *axes) / reference
         return ScattererModel(
-            positions_m=body_centre[None, :, :] + np.concatenate(positions, axis=0),
+            positions_m=positions_m,
             rcs_m2=total_rcs_m2 * np.asarray(shares, dtype=float),
             half_vectors_m=np.concatenate(halves, axis=0),
-            groups=np.asarray(groups, dtype=int))
+            groups=np.asarray(groups, dtype=int), rcs_scale=rcs_scale)
 
     def scatterers(self, times_s):
         """Scatterer centres (S, T, 3) [m] and the RCS of each scatterer (S,) [m^2]."""
@@ -594,6 +645,8 @@ class Target:
     def resolved_rcs_model(self) -> str:
         if self.rcs_model != "auto":
             return self.rcs_model
+        if self.kind == "pedestrian" and self.body_model == "full":
+            return "swerling0"          # its 14 segments already interfere like a real body
         return DEFAULT_RCS_MODEL.get(self.kind, "swerling1")
 
     def fluctuation(self, times_s, wavelength_m, radar_height_m: float = 0.0) -> np.ndarray:

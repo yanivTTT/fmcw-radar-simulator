@@ -73,7 +73,7 @@ the vertical field of view can miss high targets.
 |---|---|
 | Point reflector | none, just bulk Doppler |
 | Car | body, plus wheel-rim points whose speed ranges from 0 to 2v |
-| Pedestrian | torso, head, arms, knees and feet swinging at the gait rate (the classic "walking" pattern) |
+| Pedestrian | 14 body segments (head, chest, abdomen, pelvis, upper arms, forearms, thighs, shanks, feet) shaped as ellipsoids, each echoing with the ellipsoid radar-cross-section formula for the angle the radar sees it from. Feet stay planted during stance and swing forward in swing; knees and hips follow by inverse kinematics; arms swing opposite the legs. Body proportions from Winter's anthropometric tables; stride length grows with speed. The older 8-point person is still available (`body_model="points"`) |
 | Quadcopter drone | body plus 4 rotors × 2 blades at ~100 rev/s (0.12 m blades, 75 m/s tips). Each rotor runs at a slightly different, wandering speed |
 | Fixed-wing drone | body and wings, plus a pusher propeller spinning in the vertical plane |
 | Helicopter | 5 m main-rotor blades (very fast tips, strong blade "flashes") plus a tail rotor |

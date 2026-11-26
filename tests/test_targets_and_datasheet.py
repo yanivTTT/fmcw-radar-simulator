@@ -216,7 +216,9 @@ def test_walking_feet_stand_still_then_swing_fast():
     feet = walker.scatterer_model(times).positions_m[-2:]       # left and right foot
     foot_speed = np.diff(feet[..., 1], axis=1) / 1e-3            # along the walk (+y)
     standing = np.mean(np.abs(foot_speed) < 0.1, axis=1)
-    assert np.all((standing > 0.5) & (standing < 0.7))           # stance ~60 % of the cycle
+    # stance ~60 % of the cycle; the foot's centre moves a little while the foot rolls
+    # (toes up at heel strike, heel rising before toe-off)
+    assert np.all((standing > 0.45) & (standing < 0.7))
     assert foot_speed.max() > 3.0 * 1.2                          # swing peaks > 3x body speed
     assert np.allclose(foot_speed.mean(axis=1), 1.2, rtol=0.1)   # feet keep up with the body
 

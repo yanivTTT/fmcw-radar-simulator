@@ -198,9 +198,11 @@ def walk_geometry(matrix, radar, chirps_per_column=100):
     return times, ranges
 
 
-# Limb echo strength that best matches the six Glasgow walking recordings at 5.8 GHz
-# (fitted 0.01-0.03; arms and legs are only ~2 wavelengths wide there). Not a general default:
-# at 77 GHz limbs are optically large and need their own calibration.
+# Limb echo strength that best matches the six Glasgow walking recordings at 5.8 GHz, for
+# both the 14-segment body (spread 0.58 vs 0.67 m/s real, profile match 0.95) and the old
+# 8-point body. Real limbs echo far less than the geometric-optics ellipsoid predicts at this
+# band (legs are only ~2 wavelengths wide; clothing). Not a general default: at 77 GHz limbs
+# are optically large and need their own calibration.
 FITTED_LIMB_RCS_SCALE_5P8GHZ = 0.03
 
 
