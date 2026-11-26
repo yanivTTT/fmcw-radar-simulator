@@ -19,6 +19,7 @@ Array shapes use these letters:
 """
 from __future__ import annotations
 
+import dataclasses
 from dataclasses import dataclass, field
 
 import numpy as np
@@ -30,6 +31,8 @@ from .environment import GROUND_TYPES, VegetationModel, distributed_clutter, mul
 from .targets import Target
 
 _TINY = 1e-12                  # keeps log10 away from zero
+MIGRATION_STEP_BINS = 0.05     # range-bin update blocks: echoes move < 0.05 bin per block
+MIN_MIGRATION_BLOCK_CHIRPS = 4
 KERNEL_HALF_WIDTH_BINS = 12    # range bins kept each side of a target (Hann sidelobes < -70 dB)
 GATE_MARGIN_M = 30.0           # targets whose body is farther than this outside the gate are skipped
 MAX_PHASE_NOISE_SKIRTS = 24   # strongest echoes that get a phase-noise skirt
@@ -146,16 +149,24 @@ class FrameResult:
 
 
 def make_clutter(seed: int = 7):
-    """Static environment: random ground clutter plus a few strong discrete reflectors."""
+    """Static objects: 45 small ones (posts, signs, kerbs) and 3 strong ones (buildings).
+
+    Heights above the ground: 0.3-3 m for the small objects, 1-5 m for the strong ones.
+    """
     random = np.random.default_rng(seed)
     count = 45
     range_m = random.uniform(8.0, 170.0, count)
     azimuth = np.radians(random.uniform(-65.0, 65.0, count))
     rcs_dbsm = random.uniform(-15.0, 5.0, count)
-    strong = np.array([[-25.0, 60.0, 18.0], [30.0, 95.0, 15.0], [-12.0, 140.0, 20.0]])  # x, y, dBsm
+    strong_range = random.uniform(50.0, 150.0, 3)
+    strong_azimuth = np.radians(random.uniform(-30.0, 30.0, 3))
+    strong = np.stack([strong_range * np.sin(strong_azimuth),
+                       strong_range * np.cos(strong_azimuth),
+                       random.uniform(15.0, 20.0, 3)], axis=1)                  # x, y, dBsm
     ground_xy = np.concatenate([np.stack([range_m * np.sin(azimuth), range_m * np.cos(azimuth)],
                                          axis=1), strong[:, :2]])
-    positions_m = np.concatenate([ground_xy, np.zeros((ground_xy.shape[0], 1))], axis=1)
+    heights = np.concatenate([random.uniform(0.3, 3.0, count), random.uniform(1.0, 5.0, 3)])
+    positions_m = np.concatenate([ground_xy, heights[:, None]], axis=1)
     rcs_m2 = 10 ** (np.concatenate([rcs_dbsm, strong[:, 2]]) / 10.0)
     return positions_m, rcs_m2
 
@@ -233,7 +244,10 @@ class RadarSimulator:
         self.slow_time_history_s = 10.0           # raw slow-time kept for on-demand analysis
         self.max_detections = 64
         self.random = np.random.default_rng(seed)
-        self.clutter_positions_m, self.clutter_rcs_m2 = make_clutter()
+        # the background (objects, ground, bushes) differs from seed to seed
+        self.environment_seed = (int(seed) if seed is not None
+                                 else int(self.random.integers(0, 2 ** 31)))
+        self.clutter_positions_m, self.clutter_rcs_m2 = make_clutter(self.environment_seed)
         self.reconfigure()
 
     # ----------------------------------------------------------------- setup
@@ -352,28 +366,51 @@ class RadarSimulator:
 
         Rebuilt only when something it depends on changes.
         """
-        radar = self.params
-        key = (self.ground_type, self.ground_clutter_enabled, self.vegetation_enabled,
-               self.wind_speed_mps, self.vegetation_count, radar.radar_height_m,
-               radar.max_range_m, radar.range_resolution_m, radar.azimuth_beamwidth_deg,
-               radar.num_rx_channels, radar.carrier_freq_hz)
+        key = self._scene_key()
         if self._environment_cache[0] != key:
+            radar = self.params
             positions, rcs = [self.clutter_positions_m], [self.clutter_rcs_m2]
+            is_patch = [np.zeros(self.clutter_rcs_m2.size, dtype=bool)]
             ground = GROUND_TYPES.get(self.ground_type, GROUND_TYPES["off"])
             if self.ground_clutter_enabled and self.ground_type != "off":
-                patches = distributed_clutter(radar, ground)
+                patches = distributed_clutter(radar, ground, seed=self.environment_seed + 1)
                 positions.append(patches.positions_m)
                 rcs.append(patches.rcs_m2)
+                is_patch.append(np.ones(patches.rcs_m2.size, dtype=bool))
             vegetation = None
             if self.vegetation_enabled and self.vegetation_count > 0:
                 vegetation = VegetationModel.create(radar, self.vegetation_count,
+                                                    seed=self.environment_seed + 2,
                                                     wind_speed_mps=self.wind_speed_mps)
                 positions.append(vegetation.positions_m)                 # steady (dc) part
                 rcs.append(vegetation.rcs_m2 * vegetation.dc_fraction)
+                is_patch.append(np.zeros(vegetation.rcs_m2.size, dtype=bool))
             self._environment_cache = (key, (np.concatenate(positions), np.concatenate(rcs),
-                                             vegetation))
+                                             vegetation, np.concatenate(is_patch)))
             self._clutter_cache = None
-        return self._environment_cache[1]
+        return self._environment_cache[1][:3]
+
+    def _scene_key(self):
+        """Everything the static clutter depends on (radar and scene settings)."""
+        return (dataclasses.astuple(self.params), self.ground_type, self.polarisation,
+                self.multipath_enabled, self.ground_clutter_enabled, self.vegetation_enabled,
+                self.wind_speed_mps, self.vegetation_count, self.environment_seed)
+
+    def _static_clutter_paths(self) -> EchoPaths:
+        """Echo paths of all static clutter. Ground patches get no ground bounce: their
+        reflectivity (constant gamma) already describes the ground's own echo."""
+        positions, rcs, _ = self._environment()
+        is_patch = self._environment_cache[1][3]
+        radar_frame = self.to_radar_frame(positions)[:, None, :]
+        objects = self._echo_paths(radar_frame[~is_patch], rcs[~is_patch])
+        multipath = self.multipath_enabled
+        self.multipath_enabled = False
+        try:
+            patches = self._echo_paths(radar_frame[is_patch], rcs[is_patch])
+        finally:
+            self.multipath_enabled = multipath
+        return EchoPaths(*(np.concatenate([getattr(objects, name), getattr(patches, name)])
+                           for name in ("range_m", "amplitude", "direction_cosine", "phasor")))
 
     def _vegetation_spectra(self, times_s):
         """Range spectra of the moving part of the vegetation (or None)."""
@@ -423,11 +460,14 @@ class RadarSimulator:
         amplitude = amplitude * hardware.if_filter_gain(
             mid_range / radar.range_resolution_m / radar.chirp_duration_s, radar)
         keep = (np.abs(weights).max(axis=2) > 0.0).ravel()
+        # the amplitude was evaluated at mid-chunk; 1/R^2 makes it follow the range exactly
+        spreading = (mid_range[:, :, None] / np.maximum(ranges, 1e-3)) ** 2
         return EchoPaths(
             range_m=ranges.reshape(num_paths * num_scatterers, num_times)[keep],
             amplitude=amplitude.ravel()[keep],
             direction_cosine=(x_mid[None] / mid_range).ravel()[keep],
-            phasor=(weights * factors[None]).reshape(num_paths * num_scatterers, num_times)[keep])
+            phasor=(weights * factors[None] * spreading).reshape(
+                num_paths * num_scatterers, num_times)[keep])
 
     # ------------------------------------------------------------- data cube
     def simulate_range_cube(self, frame_start_s: float):
@@ -454,11 +494,11 @@ class RadarSimulator:
             strong_echoes.append(target_paths)
         if self.clutter_enabled:
             # static returns are identical on every chirp: synthesise once, broadcast
-            static_positions, static_rcs, _ = self._environment()
-            if self._clutter_cache is None:
-                clutter_paths = self._echo_paths(
-                    self.to_radar_frame(static_positions)[:, None, :], static_rcs)
-                self._clutter_cache = (*self._synthesize_paths(clutter_paths, 1), clutter_paths)
+            key = self._scene_key()
+            if self._clutter_cache is None or self._clutter_cache[3] != key:
+                clutter_paths = self._static_clutter_paths()
+                self._clutter_cache = (*self._synthesize_paths(clutter_paths, 1), clutter_paths,
+                                       key)
             range_cube += self._clutter_cache[0]
             if_samples += self._clutter_cache[1]
             strong_echoes.append(self._clutter_cache[2])
@@ -490,7 +530,8 @@ class RadarSimulator:
         leak *= float(hardware.if_filter_gain(leak_hz, radar))
         leak_bin = leak_hz * radar.chirp_duration_s
         dc = hardware.dc_offset_amplitude(radar)
-        dc_phase = np.exp(1j * 2 * np.pi * np.random.default_rng(99).uniform(size=num_rx))
+        dc_phase = np.exp(1j * 2 * np.pi * np.random.default_rng(
+            self.environment_seed + 3).uniform(size=num_rx))
         def wrapped(offset):            # bin offsets within +/- N/2 (the kernel is not periodic)
             return np.mod(offset + num_samples / 2, num_samples) - num_samples / 2
         lines = (leak * _hann_window_dft(wrapped(leak_bin - sample_index), num_samples)[None, :]
@@ -545,6 +586,19 @@ class RadarSimulator:
         return self._synthesize_paths(self._echo_paths(positions_m, rcs_m2, factors),
                                       positions_m.shape[1])
 
+    def migration_block_chirps(self, range_per_chirp_m) -> np.ndarray:
+        """Chirps per range-bin update for every echo (S,): each echo moves less than
+        MIGRATION_STEP_BINS of a range bin per block. Powers of two, so echoes can be
+        grouped (fast blade tips get short blocks, bodies long ones)."""
+        range_per_chirp_m = np.atleast_2d(range_per_chirp_m)
+        num_echoes, num_chirps = range_per_chirp_m.shape
+        if num_chirps < 2:
+            return np.ones(num_echoes, dtype=int)
+        fastest = np.max(np.abs(np.diff(range_per_chirp_m, axis=1)), axis=1)
+        block = MIGRATION_STEP_BINS * self.params.range_resolution_m / np.maximum(fastest, 1e-12)
+        block = 2 ** np.floor(np.log2(np.clip(block, MIN_MIGRATION_BLOCK_CHIRPS, num_chirps)))
+        return block.astype(int)
+
     def _synthesize_paths(self, paths: EchoPaths, num_chirps: int):
         """Range spectra (K, M, N) and rx0/chirp0 IF samples (N,) of echo paths."""
         radar = self.params
@@ -557,7 +611,8 @@ class RadarSimulator:
         amplitude = paths.amplitude
         within_max_range = (mid_range_m < radar.max_range_m * 0.999) & (amplitude > 0)  # IF filter
         # Doppler: exact carrier phase 4 pi R / lambda on every chirp (-> Doppler, micro-Doppler).
-        # Beat frequency and angle use the mid-frame range (range migration is neglected).
+        # The beat frequency (range bin) follows the range in blocks of MIGRATION_BLOCK_CHIRPS
+        # chirps (range migration); the angle uses the mid-frame direction.
         chirp_phasor = amplitude[:, None] * np.exp(
             1j * 4 * np.pi * range_per_chirp_m / radar.wavelength_m) * paths.phasor  # (S, M)
         antenna_phasor = np.exp(1j * np.pi * np.outer(paths.direction_cosine,
@@ -568,20 +623,30 @@ class RadarSimulator:
         # (e.g. blade segments that do not flash during this frame)
         frame_energy = np.sum(_power(chirp_phasor), axis=1) * num_samples
         audible = np.nonzero(within_max_range & (frame_energy > NEGLIGIBLE_ENERGY))[0]
-        peak_bin = np.round(beat_freq_in_bins[audible]).astype(int)
-        kernel_bins = peak_bin[:, None] + self.kernel_bin_offsets[None, :]    # (S, B)
-        kernel_values = _hann_window_dft(beat_freq_in_bins[audible, None] - kernel_bins,
-                                         num_samples).astype(np.complex64)     # (S, B)
-        # every scatterer's windowed tone as a row of a (S, N) matrix (B non-zeros per row);
-        # then the whole frame is one matrix product: (N, S) @ (S, M K)
-        kernel_matrix = np.zeros((audible.size, num_samples), dtype=np.complex64)
-        np.add.at(kernel_matrix, (np.repeat(np.arange(audible.size), kernel_bins.shape[1]),
-                                  (kernel_bins % num_samples).ravel()), kernel_values.ravel())
         chirp_antenna_coeff = (chirp_phasor[audible, :, None]
                                * antenna_phasor[audible, None, :]).astype(np.complex64)  # (S, M, K)
-        spectra = (kernel_matrix.T @ chirp_antenna_coeff.reshape(audible.size,
-                                                                 num_chirps * num_rx)
-                   ).reshape(num_samples, num_chirps, num_rx)
+        spectra = np.zeros((num_samples, num_chirps, num_rx), dtype=np.complex64)
+        block_sizes = self.migration_block_chirps(range_per_chirp_m[audible])
+        for block_chirps in np.unique(block_sizes):
+            group = np.nonzero(block_sizes == block_chirps)[0]          # echoes sharing a size
+            rows = np.repeat(np.arange(group.size), self.kernel_bin_offsets.size)
+            for first in range(0, num_chirps, int(block_chirps)):
+                block = slice(first, min(first + int(block_chirps), num_chirps))
+                middle = (block.start + block.stop - 1) // 2
+                beat_bins = range_per_chirp_m[audible[group], middle] / radar.range_resolution_m
+                kernel_bins = (np.round(beat_bins).astype(int)[:, None]
+                               + self.kernel_bin_offsets[None, :])              # (S, B)
+                kernel_values = _hann_window_dft(beat_bins[:, None] - kernel_bins,
+                                                 num_samples).astype(np.complex64)
+                # each echo's windowed tone is a row of a (S, N) matrix (B non-zeros);
+                # the block is then one matrix product: (N, S) @ (S, block x K)
+                kernel_matrix = np.zeros((group.size, num_samples), dtype=np.complex64)
+                np.add.at(kernel_matrix, (rows, (kernel_bins % num_samples).ravel()),
+                          kernel_values.ravel())
+                coefficients = chirp_antenna_coeff[group, block]
+                spectra[:, block] += (kernel_matrix.T @ coefficients.reshape(
+                    group.size, coefficients.shape[1] * num_rx)
+                                      ).reshape(num_samples, coefficients.shape[1], num_rx)
         spectra = spectra.transpose(2, 1, 0)                                   # -> (K, M, N)
 
         # raw IF samples of rx 0, chirp 0 (for the "IF signal" tab)
@@ -708,9 +773,8 @@ class RadarSimulator:
                             axis=0)
         if self.clutter_enabled:
             # static scatterers: a constant complex value, only the gate varies in time
-            static_positions, static_rcs, vegetation = self._environment()
-            clutter = self._echo_paths(self.to_radar_frame(static_positions)[:, None, :],
-                                       static_rcs)
+            vegetation = self._environment()[2]
+            clutter = self._static_clutter_paths()
             clutter_range = clutter.range_m[:, 0]
             if gated:                       # only clutter near the gate can get through it
                 near = ((clutter_range > gate_centre_m.min() - gate_half_width_m - GATE_MARGIN_M)

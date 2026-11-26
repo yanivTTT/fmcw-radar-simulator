@@ -154,3 +154,12 @@ def test_impairments_switch_off_restores_the_ideal_target_peak():
     peak_hw = with_hw.step(0.0).range_doppler_db[target_rows].max()
     peak_ideal = without.step(0.0).range_doppler_db[target_rows].max()
     assert abs(peak_hw - peak_ideal) < 1.0                 # 40 m: far above the filter corner
+
+
+def test_if_highpass_also_shapes_front_end_noise():
+    simulator = _quiet_simulator([])
+    simulator.dc_removal_enabled = False
+    profile = np.mean([simulator.step(0.05 * i).range_profile_db for i in range(4)], axis=0)
+    radar = simulator.params
+    low_bin = 2                                   # 2 / 40 us = 50 kHz, well below 175 kHz
+    assert profile[low_bin] < np.median(profile[40:100]) - 3.0

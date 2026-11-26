@@ -54,8 +54,12 @@ def test_simulated_walker_metrics_are_physical():
     metrics = signature_metrics(spectrogram_db, velocities, times)
     assert abs(metrics["torso_speed_mps"] - 1.2) < 0.35
     assert 1.5 < metrics["envelope_speed_mps"] / metrics["torso_speed_mps"] < 4.5
-    # stride cycle = speed / 1.4 Hz in the model; each foot gives a peak -> step rate x2
-    assert abs(metrics["step_rate_hz"] - 2 * 1.2 / 1.4) < 0.35
+    # true average step rate: two steps per stride over the distance actually walked (the
+    # walker slows down to turn). The rhythm metric is only ~+-35 % precise on a short walk
+    # whose step rate keeps changing, so the tolerance is wide.
+    stride_m = 1.4 * np.sqrt(1.2 / 1.4)
+    true_rate = 2 * walker.distance_travelled(np.array([8.0]))[0] / stride_m / 8.0
+    assert abs(metrics["step_rate_hz"] / true_rate - 1) < 0.4
 
 
 def test_compare_script_finds_a_simulated_walker_in_a_dat_file(tmp_path):
@@ -68,7 +72,9 @@ def test_compare_script_finds_a_simulated_walker_in_a_dat_file(tmp_path):
     radar = radar_from_header({"carrier_freq_hz": 5.8e9, "chirp_duration_s": 1e-3,
                                "samples_per_chirp": 128, "bandwidth_hz": 4e8},
                               **compare_glasgow.RECORDING_RADAR)
-    simulator = RadarSimulator(radar, [compare_glasgow.simulated_walker(1.5, 4.5, 1.1)], seed=3)
+    from radar_sim.validation import FITTED_LIMB_RCS_SCALE_5P8GHZ, simulated_walker
+    simulator = RadarSimulator(
+        radar, [simulated_walker(1.5, 4.5, 1.1, FITTED_LIMB_RCS_SCALE_5P8GHZ)], seed=3)
     simulator.ground_type = "off"
     beat = np.fft.ifft(simulate_range_matrix(simulator, 6.0), axis=1)   # windowed beat samples
     beat = beat / np.maximum(0.5 - 0.5 * np.cos(2 * np.pi * np.arange(128) / 128), 1e-3)
@@ -89,3 +95,18 @@ def test_ancortek_header_stores_the_chirp_duration_in_milliseconds(tmp_path):
     header, beat = load_ancortek_dat(path)
     assert header["chirp_duration_s"] == 1e-3
     assert beat.shape == (2, 128)
+
+
+def test_limb_speed_metric_does_not_depend_on_the_noise_level():
+    rng = np.random.default_rng(0)
+    velocities = np.linspace(-10, 10, 256)
+    times = np.arange(200) * 0.01
+    body = np.exp(-((velocities - 1.0) / 0.2) ** 2)
+    limbs = 10 ** (-2.5) * np.exp(-((velocities - 3.0) / 0.3) ** 2)   # -25 dB limb line
+    clean = 10 * np.log10(np.tile(body + limbs, (times.size, 1)) + 1e-9)
+    noisy = 10 * np.log10(np.tile(body + limbs, (times.size, 1))
+                          + 10 ** (-4.5) * rng.exponential(1.0, (times.size, velocities.size)))
+    fast_clean = signature_metrics(clean, velocities, times)["envelope_speed_mps"]
+    fast_noisy = signature_metrics(noisy, velocities, times)["envelope_speed_mps"]
+    assert abs(fast_clean - 3.3) < 0.2                   # the limb line, not the noise floor
+    assert abs(fast_clean - fast_noisy) < 0.3            # same answer at 90 dB and 45 dB SNR

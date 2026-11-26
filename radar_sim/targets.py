@@ -67,6 +67,11 @@ ASPECT_WOBBLE_DEG = {"drone": 2.0, "bird": 4.0, "flock": 4.0, "pedestrian": 2.0,
                      "cyclist": 1.0}
 WOBBLE_TONES_HZ = (0.4, 1.1)
 GROUND_VEHICLES = ("car", "truck")
+# How hard each kind can brake / accelerate when it turns around on a patrol, m/s^2.
+# Real targets cannot reverse instantly (the real recordings show ~1 s turnarounds).
+TURN_ACCELERATION_MPS2 = {"pedestrian": 1.0, "cyclist": 1.5, "car": 2.5, "truck": 1.5,
+                          "drone": 2.0, "fixed_wing": 3.0, "helicopter": 1.5, "bird": 3.0,
+                          "flock": 3.0, "point": 2.0, "turbine": 2.0}
 
 TARGET_COLORS = [
     (255, 196, 0), (0, 200, 255), (255, 90, 160), (120, 230, 90),
@@ -205,6 +210,7 @@ class Target:
     rotor_speed_jitter: float = -1.0  # rotor speed wander (fraction); -1 = default for the kind
     rcs_model: str = "auto"         # RCS fluctuation: one of RCS_MODELS
     rotor_count: int = 4            # drones: number of rotors (4 quad, 6 hexa, 8 octo)
+    limb_rcs_scale: float = 1.0     # people: echo strength of arms / legs relative to default
     color: tuple = field(default=(255, 196, 0))
     motion_start_time_s: float = 0.0  # simulation time at which the motion starts from the start point
 
@@ -225,12 +231,9 @@ class Target:
             return position, heading0 * ones, speed * ones
 
         if self.motion == "back_and_forth":
-            length = max(self.patrol_length_m, 0.1)
-            leg = np.mod(speed * elapsed_s / length, 2.0)          # 0..1 outbound, 1..2 return
-            distance = length * np.where(leg < 1.0, leg, 2.0 - leg)
-            heading = np.where(leg < 1.0, heading0, heading0 + np.pi)
+            distance, heading, speed_now = self._patrol(elapsed_s, speed, heading0)
             position = start + np.outer(distance, _forward_unit_vector(heading0))
-            return position, heading, speed * ones
+            return position, heading, speed_now
 
         if self.motion == "circular":
             radius = max(self.turn_radius_m, 0.1)
@@ -243,6 +246,53 @@ class Target:
             return position, heading, speed * ones
 
         raise ValueError(f"unknown motion {self.motion!r}")
+
+    def _patrol_profile(self, speed):
+        """Patrol timing: (peak speed, time to reach it, duration of one leg)."""
+        length = max(self.patrol_length_m, 0.1)
+        acceleration = TURN_ACCELERATION_MPS2.get(self.kind, 2.0)
+        peak = min(speed, np.sqrt(acceleration * length))     # short patrols never reach full speed
+        ramp_s = peak / acceleration
+        return peak, ramp_s, length / peak + ramp_s
+
+    def _patrol(self, elapsed_s, speed, heading0):
+        """Back-and-forth along a line with smooth stops: speed ramps down to zero at each
+        end, the body turns around while slow, then ramps up again."""
+        length = max(self.patrol_length_m, 0.1)
+        acceleration = TURN_ACCELERATION_MPS2.get(self.kind, 2.0)
+        peak, ramp_s, leg_s = self._patrol_profile(speed)
+        cycle = np.mod(elapsed_s, 2 * leg_s)
+        in_leg = np.mod(cycle, leg_s)
+        outbound = cycle < leg_s
+        covered = np.where(
+            in_leg < ramp_s, 0.5 * acceleration * in_leg ** 2,
+            np.where(in_leg < leg_s - ramp_s, 0.5 * peak * ramp_s + peak * (in_leg - ramp_s),
+                     length - 0.5 * acceleration * (leg_s - in_leg) ** 2))
+        speed_now = np.where(in_leg < ramp_s, acceleration * in_leg,
+                             np.where(in_leg < leg_s - ramp_s, peak,
+                                      acceleration * (leg_s - in_leg)))
+        distance = np.where(outbound, covered, length - covered)
+
+        # the body turns by pi while it is slow (2 ramp times around each end)
+        def turn(centre_s):
+            return np.clip((cycle - (centre_s - ramp_s)) / (2 * ramp_s), 0.0, 1.0)
+        turned = turn(leg_s) + turn(2 * leg_s) + turn(0.0) - 1.0      # -0.5 .. 1.5 turns
+        return distance, heading0 + np.pi * turned, speed_now
+
+    def distance_travelled(self, times_s):
+        """Path length covered since the motion started (m): drives the gait and wheels."""
+        elapsed_s = np.atleast_1d(np.asarray(times_s, dtype=float)) - self.motion_start_time_s
+        speed = max(float(self.speed_mps), 0.0)
+        if self.motion == "static" or speed == 0.0:
+            return np.zeros_like(elapsed_s)
+        if self.motion != "back_and_forth":
+            return speed * elapsed_s
+        length = max(self.patrol_length_m, 0.1)
+        _, _, leg_s = self._patrol_profile(speed)
+        legs = np.floor(elapsed_s / leg_s)
+        distance, _, _ = self._patrol(elapsed_s, speed, 0.0)
+        within = np.where(np.mod(legs, 2) == 0, distance, length - distance)
+        return legs * length + within
 
     # -------------------------------------------------------------- scatterers
     def resolved_rotor_speed_jitter(self) -> float:
@@ -372,20 +422,44 @@ class Target:
                           0.75 + 0.10 * np.sin(crank + phase), 0.04)                # knee
 
         elif kind == "pedestrian":
-            # stride (two steps) length grows when running: 1.4 m walking, ~2.2 m at 3.5 m/s
-            stride_length_m = 1.4 + 0.5 * np.maximum(speed - 2.0, 0.0)
-            walking = speed > 0.05
-            stride_freq_hz = np.where(walking, np.clip(speed / stride_length_m, 0.4, 2.0), 0.0)
-            stride_phase = 2 * np.pi * stride_freq_hz * t
+            # Gait: a stride (two steps) is 1.4 m when walking and grows when running. Each
+            # foot stands still on the ground for the stance part of the cycle (60 % walking,
+            # 40 % running), then swings forward one stride with a half-sine speed profile,
+            # peaking at ~4x the body speed. The gait phase follows the distance walked, so
+            # it slows down and stops with the body.
+            nominal = max(float(self.speed_mps), 0.0)
+            # stride length ~ sqrt(speed) when walking (shorter steps when slow: 1.4 m at
+            # 1.4 m/s, ~1 m at 0.7 m/s), and keeps growing when running
+            stride_length_m = (1.4 * np.sqrt(max(min(nominal, 2.0), 0.1) / 1.4)
+                               + 0.5 * max(nominal - 2.0, 0.0))
+            stance = 0.6 if nominal <= 2.0 else 0.4
+            cycles = self.distance_travelled(times_s) / stride_length_m
             swing = stride_length_m / 1.4               # limbs swing further on longer strides
-            add_point(0.03 * np.sin(2 * stride_phase), 0.0, 1.2, 0.50)              # torso
-            add_point(0.02 * np.sin(2 * stride_phase), 0.0, 1.65, 0.12)             # head
-            add_point(0.25 * swing * np.sin(stride_phase + np.pi), -0.20, 1.0, 0.06)  # left arm
-            add_point(0.25 * swing * np.sin(stride_phase), 0.20, 1.0, 0.06)           # right arm
-            add_point(0.18 * swing * np.sin(stride_phase), -0.10, 0.5, 0.05)          # left knee
-            add_point(0.18 * swing * np.sin(stride_phase + np.pi), 0.10, 0.5, 0.05)   # right knee
-            add_point(0.42 * swing * np.sin(stride_phase), -0.10, 0.1, 0.08)          # left foot
-            add_point(0.42 * swing * np.sin(stride_phase + np.pi), 0.10, 0.1, 0.08)   # right foot
+
+            def foot_offset(phase_shift):
+                """Foot position relative to the body (along, up) for one leg."""
+                cycle = np.mod(cycles + phase_shift, 1.0)
+                swing_part = np.clip((cycle - stance) / (1.0 - stance), 0.0, 1.0)
+                moved = 0.5 * (1.0 - np.cos(np.pi * swing_part))     # 0 -> 1 during the swing
+                along = stride_length_m * (moved - cycle + 0.5 * stance)     # mean offset 0
+                lift = 0.08 * np.sin(np.pi * swing_part)
+                return along, lift
+
+            stride_phase = 2 * np.pi * cycles
+            limbs = max(float(self.limb_rcs_scale), 0.0)
+            # the body surges once per step: forward speed swings ~+-10 % (gait studies),
+            # i.e. an along-track wobble of 0.1 x stride / (4 pi)
+            surge_m = 0.1 * stride_length_m / (4 * np.pi)
+            add_point(surge_m * np.sin(2 * stride_phase), 0.0, 1.2, 0.50)           # torso
+            add_point(surge_m * np.sin(2 * stride_phase), 0.0, 1.65, 0.12)          # head
+            add_point(0.25 * swing * np.sin(stride_phase + np.pi), -0.20, 1.0, 0.06 * limbs)  # left arm
+            add_point(0.25 * swing * np.sin(stride_phase), 0.20, 1.0, 0.06 * limbs)           # right arm
+            left_along, left_lift = foot_offset(0.0)
+            right_along, right_lift = foot_offset(0.5)
+            add_point(0.5 * left_along, -0.10, 0.5 + 0.5 * left_lift, 0.05 * limbs)          # left knee
+            add_point(0.5 * right_along, 0.10, 0.5 + 0.5 * right_lift, 0.05 * limbs)        # right knee
+            add_point(left_along, -0.10, 0.1 + left_lift, 0.08 * limbs)                      # left foot
+            add_point(right_along, 0.10, 0.1 + right_lift, 0.08 * limbs)                     # right foot
 
         elif kind == "drone":
             add_point(0.0, 0.0, 0.0, 0.70)
@@ -567,7 +641,8 @@ def make_preset(kind: str, index: int = 0) -> Target:
                       start_y_m=110.0, altitude_m=20.0, speed_mps=0.0, heading_deg=90.0,
                       rcs_dbsm=20.0, rotation_rate_hz=0.5, blade_length_m=12.0, color=color)
     return Target(name=f"Point {number}", kind="point", motion="static", start_x_m=20.0,
-                  start_y_m=70.0, speed_mps=0.0, heading_deg=180.0, rcs_dbsm=10.0, color=color)
+                  start_y_m=70.0, altitude_m=1.0, speed_mps=0.0, heading_deg=180.0,
+                  rcs_dbsm=10.0, color=color)                 # e.g. on a 1 m tripod
 
 
 def _variant(kind, name, **changes):

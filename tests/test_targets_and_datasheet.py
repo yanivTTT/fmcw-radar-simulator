@@ -4,6 +4,7 @@ import pytest
 from radar_sim import RadarParams, RadarSimulator, Target
 from radar_sim.datasheet import (EXAMPLE_SPECS, RadarSpec, detection_range_m, evaluate,
                                  spec_to_params)
+from radar_sim import hardware
 from radar_sim import simulator as simulator_module
 from radar_sim.simulator import _look_angles, _slant_range
 from radar_sim.targets import (BIRDS_PER_FLOCK, KINDS, MOTIONS, SCENARIOS, make_preset,
@@ -39,14 +40,22 @@ def test_range_domain_synthesis_matches_fft_of_time_signal(monkeypatch):
     amplitude = np.sqrt(radar.snr_per_sample(mid_range, rcs_m2,
                                              radar.beam_gain(azimuth, elevation)))
     amplitude = np.where(mid_range < radar.max_range_m * 0.999, amplitude, 0.0)
-    chirp_phasor = amplitude[:, None] * np.exp(1j * 4 * np.pi * range_per_chirp
-                                               / radar.wavelength_m) * factors
+    amplitude = amplitude * hardware.if_filter_gain(
+        mid_range / radar.range_resolution_m / radar.chirp_duration_s, radar)
+    spreading = (mid_range[:, None] / range_per_chirp) ** 2          # amplitude ~ 1/R^2
+    chirp_phasor = amplitude[:, None] * spreading * np.exp(
+        1j * 4 * np.pi * range_per_chirp / radar.wavelength_m) * factors
     antenna_phasor = np.exp(1j * np.pi * np.outer(direction_cosine,
                                                   np.arange(radar.num_rx_channels)))
-    beat_tone = np.exp(1j * 2 * np.pi * np.outer(mid_range / radar.range_resolution_m,
-                                                 np.arange(radar.samples_per_chirp))
-                       / radar.samples_per_chirp)
-    adc_cube = np.einsum("sm,sk,sn->kmn", chirp_phasor, antenna_phasor, beat_tone)
+    # range migration: the beat frequency follows the range of each block of chirps
+    blocks = simulator.migration_block_chirps(range_per_chirp)[:, None]           # (S, 1)
+    chirps = np.arange(radar.chirps_per_frame)[None, :]
+    starts = chirps // blocks * blocks
+    middles = (starts + np.minimum(starts + blocks, radar.chirps_per_frame) - 1) // 2
+    beat_bins = np.take_along_axis(range_per_chirp, middles, axis=1) / radar.range_resolution_m
+    beat_tone = np.exp(1j * 2 * np.pi * beat_bins[:, :, None]
+                       * np.arange(radar.samples_per_chirp) / radar.samples_per_chirp)
+    adc_cube = np.einsum("sm,sk,smn->kmn", chirp_phasor, antenna_phasor, beat_tone)
     reference = np.fft.fft(adc_cube * simulator.range_window, axis=2)
     relative_error = np.max(np.abs(spectra - reference)) / np.max(np.abs(reference))
     assert relative_error < 2e-3
@@ -184,3 +193,53 @@ def test_running_person_has_longer_strides():
     assert runner.speed_mps > 3.0
     assert 1.2 < stride_hz(runner) < 1.9                     # not speed / 1.4 (= 2.5 Hz)
     assert abs(stride_hz(walker) - 1.0) < 0.15
+
+
+# ------------------------------------------- lessons from real recordings
+def test_back_and_forth_turns_around_smoothly():
+    walker = make_preset("pedestrian").copy(heading_deg=0.0, speed_mps=1.4,
+                                            patrol_length_m=5.0)
+    times = np.arange(0.0, 20.0, 1e-3)
+    position, heading, speed = walker.body_state(times)
+    acceleration = np.abs(np.diff(speed)) / 1e-3
+    assert acceleration.max() < 1.6                              # m/s^2: no instant reversal
+    turn_rate = np.abs(np.diff(np.unwrap(heading))) / 1e-3
+    assert turn_rate.max() < 5.0                                 # rad/s: the body rotates
+    along = position[:, 1] - position[0, 1]
+    assert abs(np.ptp(along) - 5.0) < 0.05                       # still walks the full patrol
+    assert speed.max() <= 1.4 + 1e-9
+
+
+def test_walking_feet_stand_still_then_swing_fast():
+    walker = make_preset("pedestrian").copy(motion="linear", heading_deg=0.0, speed_mps=1.2)
+    times = np.arange(0.0, 7.0, 1e-3)                           # 6 gait cycles of 1.4 m
+    feet = walker.scatterer_model(times).positions_m[-2:]       # left and right foot
+    foot_speed = np.diff(feet[..., 1], axis=1) / 1e-3            # along the walk (+y)
+    standing = np.mean(np.abs(foot_speed) < 0.1, axis=1)
+    assert np.all((standing > 0.5) & (standing < 0.7))           # stance ~60 % of the cycle
+    assert foot_speed.max() > 3.0 * 1.2                          # swing peaks > 3x body speed
+    assert np.allclose(foot_speed.mean(axis=1), 1.2, rtol=0.1)   # feet keep up with the body
+
+
+def test_slow_walkers_take_shorter_strides():
+    # stride length grows ~ sqrt(speed) (gait studies): ~0.97 m at 0.66 m/s, 1.4 m at 1.4 m/s
+    def stride_rate_hz(speed):
+        walker = make_preset("pedestrian").copy(motion="linear", heading_deg=0.0,
+                                                speed_mps=speed)
+        times = np.arange(0.0, 12.0, 5e-3)
+        foot = walker.scatterer_model(times).positions_m[-1, :, 1] - walker.body_state(times)[0][:, 1]
+        spectrum = np.abs(np.fft.rfft(foot - foot.mean()))
+        return np.fft.rfftfreq(times.size, 5e-3)[np.argmax(spectrum[1:]) + 1]
+    assert abs(stride_rate_hz(0.66) - 0.66 / (1.4 * np.sqrt(0.66 / 1.4))) < 0.1
+    assert abs(stride_rate_hz(1.4) - 1.0) < 0.1
+
+
+def test_torso_speed_swings_about_ten_percent_per_step():
+    for speed in (0.7, 1.4):
+        walker = make_preset("pedestrian").copy(motion="linear", heading_deg=0.0,
+                                                speed_mps=speed)
+        times = np.arange(0.0, 6.0, 1e-3)
+        torso = walker.scatterer_model(times).positions_m[0, :, 1]
+        torso_speed = np.diff(torso) / 1e-3
+        swing = (torso_speed.max() - torso_speed.min()) / 2
+        assert 0.05 * speed < swing < 0.15 * speed

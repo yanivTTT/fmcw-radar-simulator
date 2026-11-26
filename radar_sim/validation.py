@@ -14,6 +14,7 @@ chirp after chirp.
 """
 from __future__ import annotations
 
+from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
@@ -107,12 +108,15 @@ def micro_doppler(matrix: np.ndarray, radar: RadarParams, range_bins=(2, 20),
 
 # ------------------------------------------------------------------- metrics
 def signature_metrics(spectrogram_db: np.ndarray, velocities: np.ndarray, times: np.ndarray,
-                      envelope_margin_db: float = 10.0, active_margin_db: float = 20.0):
+                      envelope_margin_db: float = 10.0, active_margin_db: float = 20.0,
+                      envelope_below_peak_db: float = 30.0):
     """Physical numbers that describe a walking signature, comparable real vs simulated.
 
     torso_speed_mps:    median |speed| of the strongest Doppler line (the torso)
-    envelope_speed_mps: median of the fastest speed with power > noise + margin, on the
-                        torso's side (feet and hands)
+    envelope_speed_mps: median of the fastest speed whose power is within
+                        envelope_below_peak_db of the column's peak (and above the noise),
+                        on the torso's side (feet and hands). Relative to the peak, so it
+                        does not depend on how noisy the recording is.
     step_rate_hz:       main rhythm of the envelope (one peak per step)
     spread_mps:         width holding 90 % of the power around the torso
     profile:            mean normalised power vs (speed - torso speed), on 'profile_axis'
@@ -123,7 +127,8 @@ def signature_metrics(spectrogram_db: np.ndarray, velocities: np.ndarray, times:
     if active.sum() < 10:
         raise ValueError("no clear target in the spectrogram")
     strongest = velocities[np.argmax(spectrogram_db, axis=1)]
-    above = spectrogram_db > noise_db + envelope_margin_db
+    above = ((spectrogram_db > noise_db + envelope_margin_db)
+             & (spectrogram_db > peak_db[:, None] - envelope_below_peak_db))
     envelope = np.zeros(times.size)
     for column in np.nonzero(active)[0]:
         same_side = above[column] & (np.sign(velocities) == np.sign(strongest[column]))
@@ -168,3 +173,96 @@ def range_bins_for(radar: RadarParams, near_m: float, far_m: float) -> tuple[int
     """Range-FFT bins covering [near_m, far_m]."""
     resolution = SPEED_OF_LIGHT / (2 * radar.bandwidth_hz)
     return int(np.floor(near_m / resolution)), int(np.ceil(far_m / resolution)) + 1
+
+
+# ------------------------------------------------- recording vs simulation
+# Ancortek SDR-KIT 580B as described in the Glasgow dataset readme: +18 dBm, Yagi ~17 dBi.
+# Its receiver imperfections are not published, so the comparison uses an ideal receiver
+# (the processing removes static returns anyway).
+ANCORTEK_RADAR = dict(tx_power_dbm=18.0, antenna_gain_dbi=17.0, azimuth_beamwidth_deg=30.0,
+                      elevation_beamwidth_deg=30.0, noise_figure_db=10.0,
+                      hardware_impairments=False)
+
+
+def walk_geometry(matrix, radar, chirps_per_column=100):
+    """Range of the strongest moving thing over time, as (times, ranges)."""
+    usable = matrix.shape[1] // 2                      # first half of the bins: positive ranges
+    columns = matrix.shape[0] // chirps_per_column
+    blocks = matrix[:columns * chirps_per_column, :usable].reshape(
+        columns, chirps_per_column, usable)
+    moving = blocks - blocks.mean(axis=1, keepdims=True)
+    power = np.mean(np.abs(moving) ** 2, axis=1)       # (columns, bins)
+    power[:, :2] = 0.0                                 # skip leakage / DC bins
+    ranges = np.argmax(power, axis=1) * radar.range_resolution_m
+    times = (np.arange(columns) + 0.5) * chirps_per_column * radar.chirp_duration_s
+    return times, ranges
+
+
+# Limb echo strength that best matches the six Glasgow walking recordings at 5.8 GHz
+# (fitted 0.01-0.03; arms and legs are only ~2 wavelengths wide there). Not a general default:
+# at 77 GHz limbs are optically large and need their own calibration.
+FITTED_LIMB_RCS_SCALE_5P8GHZ = 0.03
+
+
+def simulated_walker(near_m, far_m, speed_mps, limb_rcs_scale=1.0):
+    """A person walking straight toward / away from the radar between near_m and far_m."""
+    from .targets import Target
+    return Target(name="Walker", kind="pedestrian", motion="back_and_forth", start_x_m=0.0,
+                  start_y_m=near_m, altitude_m=0.0, speed_mps=speed_mps, heading_deg=0.0,
+                  rcs_dbsm=-1.0, patrol_length_m=max(far_m - near_m, 0.5),
+                  limb_rcs_scale=limb_rcs_scale)
+
+
+@dataclass
+class RecordingComparison:
+    name: str
+    radar: RadarParams
+    duration_s: float
+    near_m: float
+    far_m: float
+    real_db: np.ndarray            # (columns, Doppler bins)
+    simulated_db: np.ndarray
+    velocities_mps: np.ndarray
+    times_s: np.ndarray
+    real: dict                     # signature_metrics of the recording
+    simulated: dict                # signature_metrics of the simulation
+    profile_correlation: float
+
+
+def compare_recording(path, radar_settings=None, seed=1,
+                      limb_rcs_scale=FITTED_LIMB_RCS_SCALE_5P8GHZ) -> RecordingComparison:
+    """Measure the walk in a recording, simulate the same walk, process both identically."""
+    from .simulator import RadarSimulator
+    path = Path(path)
+    header, beat = load_ancortek_dat(path)
+    radar = radar_from_header(header, **(radar_settings or ANCORTEK_RADAR))
+    real_matrix = range_matrix(beat)
+    duration_s = beat.shape[0] * radar.chirp_duration_s
+    _, ranges = walk_geometry(real_matrix, radar)
+    near, far = float(np.percentile(ranges, 10)), float(np.percentile(ranges, 90))
+    bins = (max(int(near / radar.range_resolution_m) - 3, 2),
+            int(far / radar.range_resolution_m) + 4)
+    real_db, velocities, times = micro_doppler(real_matrix, radar, range_bins=bins)
+    real = signature_metrics(real_db, velocities, times)
+
+    def simulate(speed_mps):
+        simulator = RadarSimulator(
+            radar, [simulated_walker(near, far, speed_mps, limb_rcs_scale)], seed=seed)
+        simulator.ground_type = "off"        # indoor lab: no floor-bounce model
+        simulator.clutter_enabled = False    # static clutter is removed by the processing
+        spectrogram_db, _, _ = micro_doppler(simulate_range_matrix(simulator, duration_s),
+                                             radar, range_bins=bins)
+        return spectrogram_db, signature_metrics(spectrogram_db, velocities, times)
+
+    # the walker slows down to turn, so its median speed is below its cruise speed: one
+    # correction makes the simulated median body speed match the recording's
+    speed = real["torso_speed_mps"]
+    simulated_db, simulated = simulate(speed)
+    for _ in range(3):                       # speeds come in 0.1 m/s Doppler steps
+        if abs(simulated["torso_speed_mps"] - real["torso_speed_mps"]) < 0.02:
+            break
+        speed *= real["torso_speed_mps"] / max(simulated["torso_speed_mps"], 1e-3)
+        simulated_db, simulated = simulate(speed)
+    return RecordingComparison(path.name, radar, duration_s, near, far, real_db, simulated_db,
+                               velocities, times, real, simulated,
+                               compare_profiles(real, simulated))

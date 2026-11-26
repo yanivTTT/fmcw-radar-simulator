@@ -83,6 +83,7 @@ class RadarParams:
     iq_phase_imbalance_deg: float = 2.0
     adc_bits: int = 12
     adc_noise_lsb: float = 2.0             # thermal noise rms, in ADC steps
+    front_end_noise_fraction: float = 0.8  # share of the noise made before the IF filter
 
     # ---- derived quantities -------------------------------------------------
     @property

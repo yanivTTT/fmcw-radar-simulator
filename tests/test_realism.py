@@ -179,8 +179,8 @@ def test_frame_gap_samples_only_inside_bursts():
 
 def test_frame_gap_window_clamped_and_columns_spaced_per_frame():
     radar = _small_radar()
-    target = Target(kind="point", motion="linear", start_y_m=20.0, speed_mps=3.0,
-                    heading_deg=0.0, rcs_dbsm=10.0)
+    target = Target(kind="point", motion="linear", start_y_m=20.0, altitude_m=1.0,
+                    speed_mps=3.0, heading_deg=0.0, rcs_dbsm=10.0)
     simulator = RadarSimulator(radar, [target], seed=0)
     simulator.stft_window_chirps, simulator.stft_hop_chirps = 256, 128
     assert simulator.effective_stft_window == 64
@@ -283,3 +283,25 @@ def test_two_drones_have_different_rotor_speeds():
     a = first.scatterer_model(times).positions_m[first.scatterer_model(times).groups == -1]
     b = second.scatterer_model(times).positions_m[second.scatterer_model(times).groups == -1]
     assert not np.allclose(a - a.mean(axis=1, keepdims=True), b - b.mean(axis=1, keepdims=True))
+
+
+# ------------------------------------- lesson from the real recordings: no frame steps
+def test_moving_target_has_no_steps_at_frame_boundaries():
+    from radar_sim import RadarParams
+    from radar_sim.validation import simulate_range_matrix
+    radar = RadarParams(carrier_freq_hz=5.8e9, bandwidth_hz=4e8, chirp_duration_s=1e-3,
+                        samples_per_chirp=128, chirps_per_frame=128, frame_period_s=0.128,
+                        num_rx_channels=1, hardware_impairments=False)
+    walker = Target(name="Reflector", kind="point", motion="linear", start_y_m=4.5,
+                    altitude_m=1.0, speed_mps=0.8, heading_deg=0.0, rcs_dbsm=0.0)
+    simulator = RadarSimulator(radar, [walker], seed=0)
+    simulator.clutter_enabled = simulator.noise_enabled = False
+    simulator.multipath_enabled = simulator.fluctuation_enabled = False
+    matrix = simulate_range_matrix(simulator, 2.0)
+    for range_bin in (11, 12, 13):
+        steps = np.abs(np.diff(np.abs(matrix[:, range_bin])))
+        for frame in range(1, steps.size // 128):
+            boundary = steps[frame * 128 - 1]             # last chirp -> first chirp
+            inside = steps[(frame - 1) * 128:frame * 128 - 1].max()
+            # no worse than the normal range-migration steps inside the previous frame
+            assert boundary <= 2 * inside + 1e-3

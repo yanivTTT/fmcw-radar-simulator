@@ -87,9 +87,12 @@ def multipath_paths(positions_m, radar_height_m: float, ground: GroundType,
     image_range = np.maximum(np.sqrt(ground_range ** 2 + image_z ** 2), 1e-3)
     grazing = np.arctan2(radar_height_m + np.maximum(height_above_ground, 0.0),
                          np.maximum(ground_range, 1e-3))
-    gamma = (reflection_coefficient(grazing, ground.permittivity, polarisation)
-             * roughness_factor(grazing, ground.roughness_m, wavelength_m))
-    gamma = np.where((height_above_ground > 1e-6) & (radar_height_m > 0.0), gamma, 0.0)
+    # Fresnel's formula is written for waves exp(-jkR); this simulator's echoes carry
+    # exp(+jkR) (phase +4 pi R / lambda), so the reflection is the complex conjugate.
+    gamma = np.conj(reflection_coefficient(grazing, ground.permittivity, polarisation)
+                    * roughness_factor(grazing, ground.roughness_m, wavelength_m))
+    # objects resting on the ground keep their reflection (continuous); below ground: none
+    gamma = np.where((height_above_ground >= -1e-9) & (radar_height_m > 0.0), gamma, 0.0)
     direct_elevation = np.arctan2(z, np.maximum(ground_range, 1e-3))
     image_elevation = np.arctan2(image_z, np.maximum(ground_range, 1e-3))
     return MultipathPaths(

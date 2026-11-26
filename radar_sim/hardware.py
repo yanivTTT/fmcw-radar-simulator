@@ -101,6 +101,24 @@ def quantise(samples, radar):
     return convert(samples.real) + 1j * convert(samples.imag)
 
 
+def shaped_noise(shape, radar, rng):
+    """Thermal noise samples (unit power where the IF filter is flat).
+
+    Most receiver noise comes from the front end (LNA, mixer), before the IF high-pass
+    filter, so that share is shaped by the filter like the echoes; the rest (IF amplifier,
+    ADC) is white.
+    """
+    noise = (rng.standard_normal(shape) + 1j * rng.standard_normal(shape)) * np.sqrt(0.5)
+    if not radar.hardware_impairments or radar.if_highpass_hz <= 0.0:
+        return noise
+    num_samples = shape[-1]
+    signed_bins = np.fft.fftfreq(num_samples) * num_samples
+    gain = if_filter_gain(np.abs(signed_bins) / radar.chirp_duration_s, radar)
+    share = radar.front_end_noise_fraction
+    shaping = np.sqrt((1.0 - share) + share * gain ** 2)
+    return np.fft.ifft(np.fft.fft(noise, axis=-1) * shaping, axis=-1)
+
+
 def adc_round_trip(range_cube, range_window, radar, remove_dc=False, noise_rng=None):
     """Go back to ADC samples, quantise and clip them, and redo the range FFT.
 
@@ -122,8 +140,7 @@ def adc_round_trip(range_cube, range_window, radar, remove_dc=False, noise_rng=N
     valid = window > 1e-3
     samples = np.where(valid, windowed / np.where(valid, window, 1.0), 0.0)
     if noise_rng is not None:
-        noise = (noise_rng.standard_normal(samples.shape)
-                 + 1j * noise_rng.standard_normal(samples.shape)) * np.sqrt(0.5)
+        noise = shaped_noise(samples.shape, radar, noise_rng)
         samples = samples + noise
         windowed = windowed + noise * window
     digital = quantise(samples, radar)

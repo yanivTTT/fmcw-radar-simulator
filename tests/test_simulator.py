@@ -22,8 +22,9 @@ def _simulator_with(target, **settings):
 def test_point_target_lands_in_right_cell(start_y_m, speed_mps, heading_deg, start_x_m):
     motion = "static" if speed_mps == 0 else "linear"
     target = Target(kind="point", motion=motion, start_x_m=start_x_m, start_y_m=start_y_m,
-                    speed_mps=speed_mps, heading_deg=heading_deg, rcs_dbsm=10.0)
-    simulator = _simulator_with(target)
+                    altitude_m=1.0, speed_mps=speed_mps, heading_deg=heading_deg,
+                    rcs_dbsm=10.0)              # 1 m up: a point on the ground cancels its image
+    simulator = _simulator_with(target, multipath_enabled=False)   # truth SNR is free space
     frame = simulator.step(0.0)
     radar = simulator.params
     range_bin, doppler_bin = np.unravel_index(np.argmax(frame.range_doppler_db),
