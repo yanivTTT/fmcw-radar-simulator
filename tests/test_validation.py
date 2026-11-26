@@ -2,7 +2,7 @@
 import numpy as np
 
 from radar_sim import RadarParams, RadarSimulator, Target
-from radar_sim.validation import (load_ancortek_dat, micro_doppler, range_matrix,
+from radar_sim.validation import (load_ancortek_dat, micro_doppler, radar_from_header, range_matrix,
                                   signature_metrics, simulate_range_matrix)
 
 
@@ -56,3 +56,36 @@ def test_simulated_walker_metrics_are_physical():
     assert 1.5 < metrics["envelope_speed_mps"] / metrics["torso_speed_mps"] < 4.5
     # stride cycle = speed / 1.4 Hz in the model; each foot gives a peak -> step rate x2
     assert abs(metrics["step_rate_hz"] - 2 * 1.2 / 1.4) < 0.35
+
+
+def test_compare_script_finds_a_simulated_walker_in_a_dat_file(tmp_path):
+    import importlib.util
+    from pathlib import Path
+    spec = importlib.util.spec_from_file_location(
+        "compare_glasgow", Path(__file__).resolve().parents[1] / "tools" / "compare_glasgow.py")
+    compare_glasgow = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(compare_glasgow)
+    radar = radar_from_header({"carrier_freq_hz": 5.8e9, "chirp_duration_s": 1e-3,
+                               "samples_per_chirp": 128, "bandwidth_hz": 4e8},
+                              **compare_glasgow.RECORDING_RADAR)
+    simulator = RadarSimulator(radar, [compare_glasgow.simulated_walker(1.5, 4.5, 1.1)], seed=3)
+    simulator.ground_type = "off"
+    beat = np.fft.ifft(simulate_range_matrix(simulator, 6.0), axis=1)   # windowed beat samples
+    beat = beat / np.maximum(0.5 - 0.5 * np.cos(2 * np.pi * np.arange(128) / 128), 1e-3)
+    path = tmp_path / "1P99A01R1.dat"
+    _write_dat(path, beat)
+    row = compare_glasgow.compare(path)
+    assert 1.0 < row["near_m"] < 2.5 and 3.5 < row["far_m"] < 5.5
+    for key in ("torso_speed_mps", "envelope_speed_mps"):
+        assert abs(row["simulated"][key] / row["real"][key] - 1) < 0.25
+    assert row["profile_correlation"] > 0.8
+    assert row["image"].exists()
+
+
+def test_ancortek_header_stores_the_chirp_duration_in_milliseconds(tmp_path):
+    path = tmp_path / "1P01A01R1.dat"
+    path.write_text("5800000000.000000\r\n1.000000\r\n128\r\n400000000.000000\r\n"
+                    + "1812+1897i\r\n" * 256)
+    header, beat = load_ancortek_dat(path)
+    assert header["chirp_duration_s"] == 1e-3
+    assert beat.shape == (2, 128)

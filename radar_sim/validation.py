@@ -29,8 +29,11 @@ def load_ancortek_dat(path) -> tuple[dict, np.ndarray]:
     values = np.array([complex(token) for token in tokens])
     if values.size < 5:
         raise ValueError(f"{path}: too short to be an Ancortek recording")
+    chirp = float(values[1].real)
+    if chirp > 0.05:              # the Glasgow files store it in milliseconds ("1.000000")
+        chirp *= 1e-3
     header = {"carrier_freq_hz": float(values[0].real),
-              "chirp_duration_s": float(values[1].real),
+              "chirp_duration_s": chirp,
               "samples_per_chirp": int(round(values[2].real)),
               "bandwidth_hz": float(values[3].real)}
     samples = header["samples_per_chirp"]
