@@ -28,6 +28,34 @@ MODES = ["Side by side", "Swipe", "Difference"]
 DIFFERENCE_SCALE_DB = 20.0
 
 
+def describe_result(result) -> str:
+    """What is in the recording, in plain words (HTML)."""
+    d = result.description or {}
+    who = ""
+    if "subject" in d:
+        who = f"person {d['subject']}"
+        if "age" in d:
+            who += f" ({d['gender']}, {d['age']} years, {d['height_cm']} cm)"
+        who += f", {d['activity']}, repetition {d['repetition']}"
+        if "place" in d:
+            who += f"; {d['place']}"
+        who += ". "
+    motion = ""
+    if "turns" in d:
+        motion = (f"Starts walking {d['starts']}, between {d['nearest_m']:.1f} and "
+                  f"{d['farthest_m']:.1f} m, turns around {d['turns']} times, mean "
+                  f"{d['mean_speed_mps']:.2f} m/s (peak {d['peak_speed_mps']:.2f}), moving "
+                  f"{100 * d['moving_fraction']:.0f} % of the time. ")
+    radar = result.radar
+    return (f"<b>{result.name}</b> ({result.duration_s:.0f} s): {who}{motion}"
+            f"<br>The simulated person <b>replays this measured motion second by second</b> "
+            f"(dashed green line) on the same radar ({radar.carrier_freq_hz / 1e9:.1f} GHz, "
+            f"{radar.bandwidth_hz / 1e6:.0f} MHz, {radar.chirp_duration_s * 1e3:.1f} ms chirps), "
+            f"so differences at the same second come from the body model and the sensor, not "
+            f"from the walking pattern. Body-line difference: "
+            f"{result.body_line_error_mps:.2f} m/s rms.")
+
+
 class _ComparisonWorker(QtCore.QThread):
     """Runs the comparison (load, simulate, process) away from the GUI thread."""
     succeeded = QtCore.pyqtSignal(object)
@@ -99,6 +127,13 @@ class RecordingCompareView(QtWidgets.QWidget):
             "Glasgow 5.8 GHz recordings best; 1.0 is the default.")
         self.limb_spin.editingFinished.connect(self._reload)
         bar.addWidget(self.limb_spin)
+        self.track_checkbox = QtWidgets.QCheckBox("Show measured body track")
+        self.track_checkbox.setChecked(True)
+        self.track_checkbox.setToolTip(
+            "The real person's body speed, measured from the recording. The simulated "
+            "person replays exactly this motion, so the same second can be compared.")
+        self.track_checkbox.toggled.connect(lambda _: self._draw_track())
+        bar.addWidget(self.track_checkbox)
         bar.addStretch(1)
         layout.addLayout(bar)
         self.status = QtWidgets.QLabel(
@@ -171,13 +206,7 @@ class RecordingCompareView(QtWidgets.QWidget):
 
     def set_result(self, result):
         self.result = result
-        self.status.setText(
-            f"<b>{result.name}</b>: {result.duration_s:.1f} s, the person walks between "
-            f"{result.near_m:.1f} and {result.far_m:.1f} m at "
-            f"{result.real['torso_speed_mps']:.2f} m/s. The simulation walks the same span at "
-            f"the same speed on the same radar ({result.radar.carrier_freq_hz / 1e9:.1f} GHz, "
-            f"{result.radar.bandwidth_hz / 1e6:.0f} MHz, "
-            f"{result.radar.chirp_duration_s * 1e3:.1f} ms chirps).")
+        self.status.setText(describe_result(result))
         self._fill_metrics()
         self._fill_profiles()
         span = 1.5 * max(result.real["envelope_speed_mps"],
@@ -186,7 +215,24 @@ class RecordingCompareView(QtWidgets.QWidget):
             plot.setXRange(result.times_s[0], result.times_s[-1], padding=0)
             plot.setYRange(-span, span, padding=0)
         self.swipe_line.setValue(0.5 * (result.times_s[0] + result.times_s[-1]))
+        self._draw_track()
         self._show()
+
+    def _draw_track(self):
+        """The measured body speed (the motion both pictures share), as a thin line."""
+        for item in getattr(self, "_track_items", []):
+            item.getViewBox() and item.getViewBox().removeItem(item)
+        self._track_items = []
+        result = self.result
+        if result is None or result.track_times_s is None or not self.track_checkbox.isChecked():
+            return
+        speed = np.gradient(result.track_ranges_m, result.track_times_s)
+        for plot in (self.real_plot, self.sim_plot, self.swipe_plot):
+            line = pg.PlotDataItem(result.track_times_s, speed,
+                                   pen=pg.mkPen((80, 255, 120), width=1,
+                                                style=QtCore.Qt.PenStyle.DashLine))
+            plot.addItem(line)
+            self._track_items.append(line)
 
     # ------------------------------------------------------------------ views
     def _normalised(self, spectrogram_db):

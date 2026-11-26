@@ -227,6 +227,10 @@ class RecordingComparison:
     real: dict                     # signature_metrics of the recording
     simulated: dict                # signature_metrics of the simulation
     profile_correlation: float
+    track_times_s: np.ndarray = None    # measured body track the simulation replays
+    track_ranges_m: np.ndarray = None
+    description: dict = None            # what is in the recording (file name + motion)
+    body_line_error_mps: float = 0.0    # rms difference of the body speed lines (sim - real)
 
 
 def compare_recording(path, radar_settings=None, seed=1,
@@ -245,24 +249,111 @@ def compare_recording(path, radar_settings=None, seed=1,
     real_db, velocities, times = micro_doppler(real_matrix, radar, range_bins=bins)
     real = signature_metrics(real_db, velocities, times)
 
-    def simulate(speed_mps):
-        simulator = RadarSimulator(
-            radar, [simulated_walker(near, far, speed_mps, limb_rcs_scale)], seed=seed)
-        simulator.ground_type = "off"        # indoor lab: no floor-bounce model
-        simulator.clutter_enabled = False    # static clutter is removed by the processing
-        spectrogram_db, _, _ = micro_doppler(simulate_range_matrix(simulator, duration_s),
-                                             radar, range_bins=bins)
-        return spectrogram_db, signature_metrics(spectrogram_db, velocities, times)
+    # the simulated person replays the real person's measured body motion, second by
+    # second, so both pictures can be compared at the same moment
+    track_times, track_ranges = measure_body_track(real_matrix, radar, bins)
+    motion = describe_motion(track_times, track_ranges)
+    walker = simulated_walker(near, far, max(motion["mean_speed_mps"], 0.1), limb_rcs_scale)
+    walker = walker.copy(motion="recorded", start_y_m=float(track_ranges[0]),
+                         track_times_s=tuple(track_times), track_ranges_m=tuple(track_ranges))
+    simulator = RadarSimulator(radar, [walker], seed=seed)
+    simulator.ground_type = "off"            # indoor lab: no floor-bounce model
+    simulator.clutter_enabled = False        # static clutter is removed by the processing
+    simulated_db, _, _ = micro_doppler(simulate_range_matrix(simulator, duration_s), radar,
+                                       range_bins=bins)
+    simulated = signature_metrics(simulated_db, velocities, times)
 
-    # the walker slows down to turn, so its median speed is below its cruise speed: one
-    # correction makes the simulated median body speed match the recording's
-    speed = real["torso_speed_mps"]
-    simulated_db, simulated = simulate(speed)
-    for _ in range(3):                       # speeds come in 0.1 m/s Doppler steps
-        if abs(simulated["torso_speed_mps"] - real["torso_speed_mps"]) < 0.02:
-            break
-        speed *= real["torso_speed_mps"] / max(simulated["torso_speed_mps"], 1e-3)
-        simulated_db, simulated = simulate(speed)
+    def body_line(spectrogram_db):
+        return velocities[np.argmax(spectrogram_db, axis=1)]
+    line_error = float(np.sqrt(np.mean((body_line(simulated_db) - body_line(real_db)) ** 2)))
+    description = {**describe_glasgow_name(path.name), **motion,
+                   "duration_s": duration_s}
     return RecordingComparison(path.name, radar, duration_s, near, far, real_db, simulated_db,
                                velocities, times, real, simulated,
-                               compare_profiles(real, simulated))
+                               compare_profiles(real, simulated), track_times, track_ranges,
+                               description, line_error)
+
+
+# ------------------------------------------------------- measured body track
+def measure_body_track(matrix, radar, range_bins=None, smooth_s=0.15):
+    """The body's distance from the radar over time, measured from a range matrix.
+
+    The body is the strongest Doppler line: its speed is read in every spectrogram column
+    (refined between bins), smoothed, and added up into a position. The position is anchored
+    to the coarse range track (where the moving echo sits in range), and the Doppler sign is
+    checked against that track. Returns (times, ranges).
+    """
+    coarse_times, coarse_ranges = walk_geometry(matrix, radar)
+    if range_bins is None:
+        near, far = np.percentile(coarse_ranges, 10), np.percentile(coarse_ranges, 90)
+        range_bins = (max(int(near / radar.range_resolution_m) - 3, 2),
+                      int(far / radar.range_resolution_m) + 4)
+    spectrogram_db, velocities, times = micro_doppler(matrix, radar, range_bins=range_bins)
+    noise_db = np.median(spectrogram_db)
+    peak = np.argmax(spectrogram_db, axis=1)
+    columns = np.arange(times.size)
+    speed = np.empty(times.size)
+    for column in columns:                       # power-weighted centre of the peak +-2 bins
+        window = np.arange(max(peak[column] - 2, 0), min(peak[column] + 3, velocities.size))
+        weights = 10 ** ((spectrogram_db[column, window] - spectrogram_db[column].max()) / 10)
+        speed[column] = np.sum(weights * velocities[window]) / np.sum(weights)
+    clear = spectrogram_db.max(axis=1) > noise_db + 20.0
+    if clear.sum() >= 2:
+        speed = np.interp(times, times[clear], speed[clear])
+    step_s = times[1] - times[0]
+    width = max(int(round(smooth_s / step_s)), 1)
+    padded = np.pad(speed, width, mode="edge")
+    speed = np.convolve(padded, np.ones(width) / width, mode="same")[width:-width]
+    position = np.concatenate([[0.0], np.cumsum(0.5 * (speed[1:] + speed[:-1]) * step_s)])
+    on_coarse = np.interp(coarse_times, times, position)
+    if np.corrcoef(on_coarse, coarse_ranges)[0, 1] < 0:      # opposite Doppler sign convention
+        position = -position
+        on_coarse = -on_coarse
+    return times, position + np.median(coarse_ranges - on_coarse)
+
+
+# ------------------------------------------- the Glasgow dataset's file names
+GLASGOW_ACTIVITIES = {1: "walking back and forth", 2: "sitting down on a chair",
+                      3: "standing up from a chair", 4: "bending to pick up an object",
+                      5: "drinking from a cup or glass", 6: "simulated frontal fall"}
+# December 2017, University of Glasgow laboratory room (readme of the dataset):
+# subject -> (age, height cm, gender); all right-handed except where unknown.
+GLASGOW_SUBJECTS_DEC_2017 = {
+    "P36": (27, 182, "male"), "P37": (27, 176, "male"), "P38": (28, 182, "male"),
+    "P39": (23, 182, "male"), "P40": (22, 183, "male"), "P41": (23, 185, "male"),
+    "P42": (22, 180, "male"), "P43": (25, 181, "male"), "P44": (27, 167, "male"),
+    "P45": (25, 173, "male"), "P46": (31, 167, "male"), "P47": (27, 180, "male"),
+    "P48": (34, 172, "male"), "P50": (24, 182, "male"), "P51": (26, 178, "male"),
+    "P52": (26, 170, "male"), "P53": (21, 180, "male"), "P54": (21, 180, "male"),
+    "P55": (23, 188, "male"), "P56": (32, 170, "male")}
+
+
+def describe_glasgow_name(name) -> dict:
+    """Decode a file name like 1P36A01R01.dat: activity, subject, repetition (+ subject data)."""
+    import re
+    match = re.match(r"(\d)P(\d+)A(\d+)R(\d+)", Path(name).stem)
+    if match is None:
+        return {}
+    activity, subject, _, repetition = match.groups()
+    subject = f"P{int(subject):02d}"
+    info = {"activity": GLASGOW_ACTIVITIES.get(int(activity), f"activity {activity}"),
+            "subject": subject, "repetition": int(repetition)}
+    if subject in GLASGOW_SUBJECTS_DEC_2017:
+        age, height, gender = GLASGOW_SUBJECTS_DEC_2017[subject]
+        info.update(age=age, height_cm=height, gender=gender,
+                    place="University of Glasgow laboratory room, December 2017")
+    return info
+
+
+def describe_motion(times, ranges, stop_speed_mps=0.15) -> dict:
+    """Plain numbers about a measured walk: span, speeds, direction changes."""
+    speed = np.gradient(ranges, times)
+    moving = np.abs(speed) > stop_speed_mps
+    direction = np.sign(speed[moving])
+    turns = int(np.sum(direction[1:] != direction[:-1]))
+    first = "toward the radar" if direction.size and direction[0] < 0 else "away from the radar"
+    return {"nearest_m": float(np.min(ranges)), "farthest_m": float(np.max(ranges)),
+            "mean_speed_mps": float(np.mean(np.abs(speed[moving]))) if moving.any() else 0.0,
+            "peak_speed_mps": float(np.max(np.abs(speed))),
+            "turns": turns, "starts": first,
+            "moving_fraction": float(np.mean(moving))}

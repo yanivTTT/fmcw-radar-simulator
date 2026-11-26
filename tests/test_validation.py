@@ -110,3 +110,29 @@ def test_limb_speed_metric_does_not_depend_on_the_noise_level():
     fast_noisy = signature_metrics(noisy, velocities, times)["envelope_speed_mps"]
     assert abs(fast_clean - 3.3) < 0.2                   # the limb line, not the noise floor
     assert abs(fast_clean - fast_noisy) < 0.3            # same answer at 90 dB and 45 dB SNR
+
+
+def test_measure_body_track_recovers_a_known_walk():
+    from radar_sim.validation import measure_body_track
+    radar = _ancortek_like_radar()
+    track_times = np.arange(0.0, 8.0, 0.05)
+    track_ranges = 5.0 - 1.3 * np.sin(2 * np.pi * track_times / 7.0)     # toward, then away
+    walker = Target(name="Walker", kind="pedestrian", motion="recorded", start_y_m=5.0,
+                    speed_mps=0.8, heading_deg=0.0, limb_rcs_scale=0.03,
+                    track_times_s=tuple(track_times), track_ranges_m=tuple(track_ranges))
+    simulator = RadarSimulator(radar, [walker], seed=0)
+    simulator.clutter_enabled = False
+    simulator.ground_type = "off"
+    matrix = simulate_range_matrix(simulator, 8.0)
+    times, ranges = measure_body_track(matrix, radar)
+    truth = 5.0 - 1.3 * np.sin(2 * np.pi * times / 7.0)
+    inner = (times > 0.5) & (times < 7.5)
+    assert np.sqrt(np.mean((ranges[inner] - truth[inner]) ** 2)) < 0.2       # metres
+
+
+def test_glasgow_file_names_are_decoded():
+    from radar_sim.validation import describe_glasgow_name
+    info = describe_glasgow_name("1P36A01R01.dat")
+    assert info["activity"] == "walking back and forth"
+    assert info["subject"] == "P36" and info["repetition"] == 1
+    assert info["age"] == 27 and info["height_cm"] == 182

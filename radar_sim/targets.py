@@ -18,7 +18,7 @@ import numpy as np
 
 KINDS = ["point", "car", "truck", "cyclist", "pedestrian", "drone", "fixed_wing", "helicopter",
          "bird", "flock", "turbine"]
-MOTIONS = ["static", "linear", "back_and_forth", "circular"]
+MOTIONS = ["static", "linear", "back_and_forth", "circular", "recorded"]
 
 KIND_LABELS = {
     "point": "Point reflector",
@@ -38,6 +38,7 @@ MOTION_LABELS = {
     "linear": "Linear (constant velocity)",
     "back_and_forth": "Back and forth (patrol)",
     "circular": "Circular (orbit)",
+    "recorded": "Recorded path (replays a measured track)",
 }
 BIRDS_PER_FLOCK = 5
 FLAP_GLIDE_CYCLE_S = 1.5        # one bird flap-then-glide cycle
@@ -59,7 +60,7 @@ RCS_MODEL_LABELS = {"auto": "Typical for the type", "swerling0": "Steady (Swerli
                     "swerling3": "One big part + many small (Swerling 3)"}
 DEFAULT_RCS_MODEL = {"point": "swerling0", "car": "swerling3", "truck": "swerling3",
                      "turbine": "swerling3"}
-TARGET_SIZE_M = {"point": 0.1, "car": 4.5, "truck": 12.0, "cyclist": 1.8, "pedestrian": 0.6, "drone": 0.4, "fixed_wing": 2.0,
+TARGET_SIZE_M = {"point": 0.1, "car": 4.5, "truck": 12.0, "cyclist": 1.8, "pedestrian": 0.35, "drone": 0.4, "fixed_wing": 2.0,
                  "helicopter": 10.0, "bird": 0.3, "flock": 0.3, "turbine": 3.0}
 # small attitude wobble of the platform (wind, gait, suspension), degrees
 ASPECT_WOBBLE_DEG = {"drone": 2.0, "bird": 4.0, "flock": 4.0, "pedestrian": 2.0,
@@ -69,6 +70,8 @@ WOBBLE_TONES_HZ = (0.4, 1.1)
 GROUND_VEHICLES = ("car", "truck")
 # How hard each kind can brake / accelerate when it turns around on a patrol, m/s^2.
 # Real targets cannot reverse instantly (the real recordings show ~1 s turnarounds).
+GAIT_SMOOTHING_S = 0.4         # recorded tracks: speed smoothing for the step rhythm
+TURN_DURATION_S = 1.0          # a walking person turns around in about a second
 TURN_ACCELERATION_MPS2 = {"pedestrian": 1.0, "cyclist": 1.5, "car": 2.5, "truck": 1.5,
                           "drone": 2.0, "fixed_wing": 3.0, "helicopter": 1.5, "bird": 3.0,
                           "flock": 3.0, "point": 2.0, "turbine": 2.0}
@@ -211,6 +214,10 @@ class Target:
     rcs_model: str = "auto"         # RCS fluctuation: one of RCS_MODELS
     rotor_count: int = 4            # drones: number of rotors (4 quad, 6 hexa, 8 octo)
     limb_rcs_scale: float = 1.0     # people: echo strength of arms / legs relative to default
+    # motion "recorded": distance from the radar (m) at each time (s), e.g. measured from a
+    # real recording; the target moves along the line from the radar through its start point
+    track_times_s: tuple = ()
+    track_ranges_m: tuple = ()
     color: tuple = field(default=(255, 196, 0))
     motion_start_time_s: float = 0.0  # simulation time at which the motion starts from the start point
 
@@ -223,7 +230,10 @@ class Target:
         speed = max(float(self.speed_mps), 0.0)
         ones = np.ones_like(elapsed_s)
 
-        if self.motion == "static" or speed == 0.0:
+        if self.motion == "recorded" and len(self.track_times_s) > 1:
+            return self._recorded_state(elapsed_s)
+
+        if self.motion in ("static", "recorded") or speed == 0.0:   # recorded, no track: still
             return np.tile(start, (elapsed_s.size, 1)), heading0 * ones, 0.0 * ones
 
         if self.motion == "linear":
@@ -279,11 +289,53 @@ class Target:
         turned = turn(leg_s) + turn(2 * leg_s) + turn(0.0) - 1.0      # -0.5 .. 1.5 turns
         return distance, heading0 + np.pi * turned, speed_now
 
+    def _track(self):
+        """Recorded track as arrays: times, ranges, radial speed, cumulative path length."""
+        times = np.asarray(self.track_times_s, dtype=float)
+        ranges = np.asarray(self.track_ranges_m, dtype=float)
+        velocity = np.gradient(ranges, times)
+        # path length for the gait: from the speed smoothed over GAIT_SMOOTHING_S, so small
+        # measurement jitter in a recorded track does not add fake steps
+        step_s = max(float(np.median(np.diff(times))), 1e-3)
+        smooth = max(int(round(GAIT_SMOOTHING_S / step_s)), 1)
+        steady = np.convolve(np.pad(velocity, smooth, mode="edge"), np.ones(smooth) / smooth,
+                             mode="same")[smooth:-smooth]
+        walked = np.concatenate([[0.0], np.cumsum(0.5 * (np.abs(steady[1:])
+                                                         + np.abs(steady[:-1]))
+                                                  * np.diff(times))])
+        # facing: away (0) or toward (pi) the radar, blended over TURN_DURATION_S so a person
+        # turns around in about a second, always the same way round (continuous angle)
+        facing = np.where(velocity >= 0.0, 0.0, np.pi)
+        step_s = max(float(np.median(np.diff(times))), 1e-3)
+        width = max(int(round(TURN_DURATION_S / step_s)), 1)
+        padded = np.pad(facing, width, mode="edge")
+        turned = np.convolve(padded, np.ones(width) / width, mode="same")[width:-width]
+        return times, ranges, velocity, walked, turned
+
+    def _recorded_state(self, elapsed_s):
+        """Replay a measured track along the line from the radar through the start point.
+
+        The body faces the way it moves; around a stop it turns smoothly (its heading
+        blends between away and toward over ~0.15 m/s of speed).
+        """
+        times, ranges, velocity, _, turned = self._track()
+        direction = np.array([self.start_x_m, self.start_y_m, 0.0])
+        direction /= max(np.linalg.norm(direction), 1e-9)
+        range_now = np.interp(elapsed_s, times, ranges)
+        velocity_now = np.interp(elapsed_s, times, velocity)
+        position = range_now[:, None] * direction + np.array([0.0, 0.0, self.altitude_m])
+        away = np.arctan2(direction[0], direction[1])
+        heading = away + np.interp(elapsed_s, times, turned)
+        return position, heading, np.abs(velocity_now)
+
     def distance_travelled(self, times_s):
         """Path length covered since the motion started (m): drives the gait and wheels."""
         elapsed_s = np.atleast_1d(np.asarray(times_s, dtype=float)) - self.motion_start_time_s
+        if self.motion == "recorded" and len(self.track_times_s) > 1:
+            times, _, _, walked, _ = self._track()
+            return np.interp(elapsed_s, times, walked)
         speed = max(float(self.speed_mps), 0.0)
-        if self.motion == "static" or speed == 0.0:
+        if self.motion in ("static", "recorded") or speed == 0.0:
             return np.zeros_like(elapsed_s)
         if self.motion != "back_and_forth":
             return speed * elapsed_s
@@ -450,6 +502,8 @@ class Target:
             # the body surges once per step: forward speed swings ~+-10 % (gait studies),
             # i.e. an along-track wobble of 0.1 x stride / (4 pi)
             surge_m = 0.1 * stride_length_m / (4 * np.pi)
+            if self.motion == "recorded":
+                surge_m = 0.0           # a recorded track already contains the real surges
             add_point(surge_m * np.sin(2 * stride_phase), 0.0, 1.2, 0.50)           # torso
             add_point(surge_m * np.sin(2 * stride_phase), 0.0, 1.65, 0.12)          # head
             add_point(0.25 * swing * np.sin(stride_phase + np.pi), -0.20, 1.0, 0.06 * limbs)  # left arm

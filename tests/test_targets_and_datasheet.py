@@ -243,3 +243,23 @@ def test_torso_speed_swings_about_ten_percent_per_step():
         torso_speed = np.diff(torso) / 1e-3
         swing = (torso_speed.max() - torso_speed.min()) / 2
         assert 0.05 * speed < swing < 0.15 * speed
+
+
+# ------------------------------------------------ replaying a measured motion
+def test_recorded_motion_replays_the_track():
+    track_times = np.arange(0.0, 10.0, 0.05)
+    track_ranges = 5.5 + 1.2 * np.sin(2 * np.pi * track_times / 6.0)     # walks out and back
+    walker = Target(name="Replay", kind="pedestrian", motion="recorded", start_x_m=0.0,
+                    start_y_m=5.5, speed_mps=0.8, heading_deg=0.0,
+                    track_times_s=tuple(track_times), track_ranges_m=tuple(track_ranges))
+    times = np.arange(0.5, 9.5, 1e-3)
+    position, heading, speed = walker.body_state(times)
+    expected = 5.5 + 1.2 * np.sin(2 * np.pi * times / 6.0)
+    assert np.max(np.abs(position[:, 1] - expected)) < 0.01             # follows the track
+    true_speed = np.abs(1.2 * 2 * np.pi / 6.0 * np.cos(2 * np.pi * times / 6.0))
+    assert np.max(np.abs(speed - true_speed)) < 0.05
+    assert np.max(np.abs(np.diff(np.unwrap(heading)))) < 0.05          # turns smoothly
+    walked = walker.distance_travelled(np.array([0.0, 9.0]))
+    assert abs((walked[1] - walked[0]) - np.trapezoid(
+        np.abs(np.gradient(track_ranges, track_times))[track_times <= 9.0],
+        track_times[track_times <= 9.0])) < 0.1
