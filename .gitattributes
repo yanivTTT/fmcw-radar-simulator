@@ -1,0 +1,5 @@
+# Store text files with LF line endings (Python standard), whatever the editor uses
+* text=auto eol=lf
+*.png binary
+*.dat binary
+*.7z binary
