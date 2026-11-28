@@ -20,21 +20,23 @@ def test_the_default_radar_sees_the_default_drone():
     assert drone.in_fov_fraction == 1.0
 
 
-def _truth(detected, snr_db=25.0, range_m=50.0, azimuth_deg=0.0, elevation_deg=10.0):
+def _truth(detected, snr_db=25.0, range_m=50.0, speed=-4.0, azimuth_deg=0.0,
+           elevation_deg=10.0):
     return TargetTruth(name="Drone", x_m=0.0, y_m=range_m, z_m=20.0, range_m=range_m,
-                       radial_velocity_mps=-4.0, azimuth_deg=azimuth_deg,
+                       radial_velocity_mps=speed, azimuth_deg=azimuth_deg,
                        elevation_deg=elevation_deg, snr_db=snr_db, detected=detected)
 
 
-def test_verdict_text_says_yes_or_no_in_plain_words():
-    from radar_sim.gui import detection_verdict
-    radar = RadarParams()
-    yes = detection_verdict(_truth(True), radar, recent=[True] * 18 + [False] * 2,
-                            threshold_db=5.6)
-    assert "DETECTED" in yes and "90 %" in yes and "50 m" in yes
-    weak = detection_verdict(_truth(False, snr_db=3.0), radar, recent=[False] * 20,
-                             threshold_db=5.6)
-    assert "NOT DETECTED" in weak and "too weak" in weak
-    outside = detection_verdict(_truth(False, azimuth_deg=80.0), radar, recent=[False],
-                                threshold_db=5.6)
-    assert "outside" in outside
+def test_miss_reason_in_a_few_words():
+    from radar_sim.gui import miss_reason
+    radar = RadarParams()                     # max range 192 m, max speed 24.3 m/s, FOV 120 x 60
+    def why(**changes):
+        return miss_reason(_truth(False, **changes), radar, threshold_db=5.6, mti_enabled=True)
+    assert miss_reason(_truth(True), radar, 5.6, True) == ""
+    assert "range" in why(range_m=250.0, snr_db=float("-inf"))
+    assert "field of view" in why(azimuth_deg=80.0)
+    assert "field of view" in why(elevation_deg=40.0)
+    assert "too fast" in why(speed=30.0)
+    assert "too slow" in why(speed=0.1)
+    assert "too weak" in why(snr_db=3.0)
+    assert "masked" in why()                  # strong, in view, normal speed, still missed

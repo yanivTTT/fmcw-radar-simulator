@@ -337,7 +337,6 @@ class RadarWindow(QtWidgets.QMainWindow):
         self.simulator.mti_enabled = True
         self.simulator.vegetation_enabled = False
         self.simulator.reconfigure()
-        self._recent_detections: dict[str, deque] = {}
         self.candidate_specs: list[RadarSpec] = [spec.copy() for spec in EXAMPLE_SPECS]
 
         self.sim_time_s = 0.0
@@ -450,10 +449,11 @@ class RadarWindow(QtWidgets.QMainWindow):
         bottom_layout.setContentsMargins(2, 0, 2, 2)
         self.status_label = QtWidgets.QLabel()
         bottom_layout.addWidget(self.status_label)
-        self.truth_table = QtWidgets.QTableWidget(0, 9)
+        self.truth_table = QtWidgets.QTableWidget(0, 10)
         self.truth_table.setHorizontalHeaderLabels(
             ["Target", "Type", "Slant range [m]", "Radial vel. [m/s]", "Azimuth [°]",
-             "Elevation [°]", "Position x, y, z [m]", "Predicted SNR [dB]", "Detected"])
+             "Elevation [°]", "Position x, y, z [m]", "Predicted SNR [dB]", "Detected",
+             "Why not detected"])
         self.truth_table.horizontalHeader().setSectionResizeMode(
             QtWidgets.QHeaderView.ResizeMode.Stretch)
         self.truth_table.verticalHeader().setVisible(False)
@@ -464,17 +464,7 @@ class RadarWindow(QtWidgets.QMainWindow):
         live_splitter.setStretchFactor(0, 5)
         live_splitter.setStretchFactor(1, 1)
         live_splitter.setSizes([800, 180])
-        # the project's question, answered in plain words above the plots
-        self.verdict_label = QtWidgets.QLabel()
-        self.verdict_label.setWordWrap(True)
-        self.verdict_label.setStyleSheet(
-            "QLabel { font-size: 15pt; padding: 6px 10px; border-radius: 6px; }")
-        live = QtWidgets.QWidget()
-        live_layout = QtWidgets.QVBoxLayout(live)
-        live_layout.setContentsMargins(0, 0, 0, 0)
-        live_layout.addWidget(self.verdict_label)
-        live_layout.addWidget(live_splitter, 1)
-        return live
+        return live_splitter
 
     def _build_simulation_group(self):
         box = QtWidgets.QGroupBox("Simulation")
@@ -1806,7 +1796,6 @@ class RadarWindow(QtWidgets.QMainWindow):
                 brush=[pg.mkBrush(target.color) for target in self.targets], pen=None)
 
         self._update_truth_table(frame)
-        self._update_verdict(frame)
         frames_per_second = 0.0
         if len(self._frame_wall_times) > 2:
             frames_per_second = (len(self._frame_wall_times) - 1) / max(
@@ -1817,28 +1806,6 @@ class RadarWindow(QtWidgets.QMainWindow):
             f"{frames_per_second:4.1f} fps &nbsp;|&nbsp; CFAR detections: <b>{num_detections}</b>"
             f" &nbsp;|&nbsp; "
             f"{'MTI on (static returns removed)' if self.simulator.mti_enabled else 'MTI off'}")
-
-    def _update_verdict(self, frame):
-        """Banner: is the drone (or the selected target) detected right now?"""
-        if not frame.truth:
-            self.verdict_label.setText("Add a target to see whether the radar detects it.")
-            self.verdict_label.setStyleSheet(self.verdict_label.styleSheet().split("QLabel")[0]
-                                             + "QLabel { font-size: 15pt; padding: 6px 10px; }")
-            return
-        drones = [i for i, t in enumerate(self.targets) if t.kind in ("drone", "fixed_wing")]
-        selected = self.target_list.currentRow()
-        index = drones[0] if drones and selected not in drones else max(selected, 0)
-        index = min(index, len(frame.truth) - 1)
-        truth = frame.truth[index]
-        recent = self._recent_detections.setdefault(truth.name, deque(maxlen=40))
-        recent.append(bool(truth.detected and self.simulator.cfar_enabled))
-        text = detection_verdict(truth, self.radar, list(recent),
-                                 self.simulator.cfar_threshold_db)
-        colour = "#1d4a2c" if truth.detected else "#5e1f22"
-        self.verdict_label.setStyleSheet(
-            "QLabel { font-size: 15pt; padding: 6px 10px; border-radius: 6px; "
-            f"background: {colour}; color: white; }}")
-        self.verdict_label.setText(text)
 
     def _update_truth_table(self, frame):
         radar = self.radar
@@ -1858,7 +1825,10 @@ class RadarWindow(QtWidgets.QMainWindow):
                      f"{truth.x_m:.1f}, {truth.y_m:.1f}, {truth.z_m:.1f}",
                      f"{truth.snr_db:.1f}" if np.isfinite(truth.snr_db) else "beyond max range",
                      ("✔ yes" if truth.detected else "✘ no")
-                     if self.simulator.cfar_enabled else "—"]
+                     if self.simulator.cfar_enabled else "—",
+                     miss_reason(truth, radar, self.simulator.cfar_threshold_db,
+                                 self.simulator.mti_enabled)
+                     if self.simulator.cfar_enabled else ""]
             colors = [QtGui.QColor(*target.color), normal,
                       normal if in_range else QtGui.QColor("#ff6b6b"),
                       warning if abs(truth.radial_velocity_mps) > radar.max_velocity_mps else normal,
@@ -1866,32 +1836,30 @@ class RadarWindow(QtWidgets.QMainWindow):
                       warning if abs(truth.elevation_deg) > radar.elevation_beamwidth_deg / 2
                       else normal,
                       normal, normal,
-                      QtGui.QColor("#5be37a" if truth.detected else "#ff6b6b")]
+                      QtGui.QColor("#5be37a" if truth.detected else "#ff6b6b"), warning]
             for column, (text, color) in enumerate(zip(texts, colors)):
                 item = table.item(row, column)
                 item.setText(text)
                 item.setForeground(color)
 
 
-def detection_verdict(truth, radar, recent, threshold_db):
-    """One plain sentence: is this target detected, and why (not)?"""
-    seen = 100 * np.mean(recent) if recent else 0.0
-    where = (f"{truth.range_m:.0f} m away, {abs(truth.radial_velocity_mps):.1f} m/s "
-             f"{'away' if truth.radial_velocity_mps > 0 else 'toward the radar'}")
-    history = f" · detected in {seen:.0f} % of the last {len(recent)} frames"
+def miss_reason(truth, radar, threshold_db, mti_enabled) -> str:
+    """Why a target was not detected, in a few words ("" when it was detected)."""
     if truth.detected:
-        return (f"✔ {truth.name} DETECTED — {where}, signal {truth.snr_db:.0f} dB above "
-                f"the noise{history}")
+        return ""
     if not np.isfinite(truth.snr_db) or truth.range_m >= radar.max_range_m:
-        why = f"beyond the radar's {radar.max_range_m:.0f} m maximum range"
-    elif (abs(truth.azimuth_deg) > radar.azimuth_beamwidth_deg / 2
-          or abs(truth.elevation_deg - radar.beam_tilt_deg) > radar.elevation_beamwidth_deg / 2):
-        why = "outside the radar's field of view"
-    elif truth.snr_db < threshold_db + 3.0:
-        why = f"too weak: signal {truth.snr_db:.0f} dB, the detector needs ≈{threshold_db:.0f} dB"
-    else:
-        why = "masked right now (slow, near clutter, or a fading echo)"
-    return f"✘ {truth.name} NOT DETECTED — {where}; {why}{history}"
+        return f"beyond max range ({radar.max_range_m:.0f} m)"
+    if abs(truth.azimuth_deg) > radar.azimuth_beamwidth_deg / 2:
+        return "outside field of view (too far left/right)"
+    if abs(truth.elevation_deg - radar.beam_tilt_deg) > radar.elevation_beamwidth_deg / 2:
+        return "outside field of view (too high/low)"
+    if abs(truth.radial_velocity_mps) > radar.max_velocity_mps:
+        return f"too fast: speed wraps (max ±{radar.max_velocity_mps:.0f} m/s)"
+    if mti_enabled and abs(truth.radial_velocity_mps) < 1.5 * radar.velocity_resolution_mps:
+        return "too slow: removed with the static clutter (MTI)"
+    if truth.snr_db < threshold_db + 3.0:
+        return f"too weak: {truth.snr_db:.0f} dB, needs ≈{threshold_db:.0f} dB"
+    return "masked (echo fading or nearby clutter)"
 
 
 def apply_dark_theme(app):
