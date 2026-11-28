@@ -7,7 +7,8 @@ rotors at ~110 rev/s) flying toward and away from a 77 GHz radar, 12 m up, betwe
 and 25 m. The table under the plots answers every frame: **Detected ✔ / ✘**, the drone's
 distance, speed and predicted signal strength, and, when it is missed, **why**: beyond the
 maximum range, outside the field of view, too fast (its speed wraps), too slow (removed
-with the static clutter), too weak, or masked.
+with the static clutter), too weak, or **unknown** when the cause is not clear (a
+borderline signal, or a strong echo that faded for a moment).
 
 To try another radar, change its parameters in the **Radar** box (the *Datasheet* tab
 takes shop-style specs, or load an example radar) and watch the banner. The micro-Doppler

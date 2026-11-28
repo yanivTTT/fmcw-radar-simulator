@@ -38,5 +38,7 @@ def test_miss_reason_in_a_few_words():
     assert "field of view" in why(elevation_deg=40.0)
     assert "too fast" in why(speed=30.0)
     assert "too slow" in why(speed=0.1)
-    assert "too weak" in why(snr_db=3.0)
-    assert "masked" in why()                  # strong, in view, normal speed, still missed
+    assert "too weak" in why(snr_db=3.0)                 # clearly below the 5.6 dB threshold
+    borderline = why(snr_db=7.0)                         # close to the threshold: not sure
+    assert borderline.startswith("unknown") and "borderline" in borderline
+    assert why().startswith("unknown")                   # strong, in view, normal speed: not sure

@@ -1857,9 +1857,13 @@ def miss_reason(truth, radar, threshold_db, mti_enabled) -> str:
         return f"too fast: speed wraps (max ±{radar.max_velocity_mps:.0f} m/s)"
     if mti_enabled and abs(truth.radial_velocity_mps) < 1.5 * radar.velocity_resolution_mps:
         return "too slow: removed with the static clutter (MTI)"
-    if truth.snr_db < threshold_db + 3.0:
+    if truth.snr_db < threshold_db - 1.0:
         return f"too weak: {truth.snr_db:.0f} dB, needs ≈{threshold_db:.0f} dB"
-    return "masked (echo fading or nearby clutter)"
+    # from here on the cause is a guess, so say so
+    if truth.snr_db < threshold_db + 3.0:
+        return (f"unknown: borderline signal ({truth.snr_db:.0f} dB, needs ≈{threshold_db:.0f}"
+                " dB), may come and go")
+    return "unknown: strong and in view (maybe a fading echo or nearby clutter)"
 
 
 def apply_dark_theme(app):
