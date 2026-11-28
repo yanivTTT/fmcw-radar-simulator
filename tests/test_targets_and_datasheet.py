@@ -13,7 +13,7 @@ from radar_sim.targets import (BIRDS_PER_FLOCK, KINDS, MOTIONS, SCENARIOS, make_
 
 def test_skipping_weak_scatterers_stays_far_below_the_noise(monkeypatch):
     radar = RadarParams(samples_per_chirp=128, chirps_per_frame=16, num_rx_channels=4)
-    simulator = RadarSimulator(radar, make_scenario(list(SCENARIOS)[1]), seed=0)
+    simulator = RadarSimulator(radar, make_scenario("Airspace: drones vs birds"), seed=0)
     chirp_times_s = np.arange(radar.chirps_per_frame) * radar.chirp_duration_s
     scatterers = simulator._target_scatterers(chirp_times_s)
     with_skipping, _ = simulator._synthesize_range_spectra(*scatterers)
@@ -27,7 +27,7 @@ def test_range_domain_synthesis_matches_fft_of_time_signal(monkeypatch):
     """The analytic range spectrum must equal FFT(window * time-domain beat signal)."""
     monkeypatch.setattr(simulator_module, "NEGLIGIBLE_ENERGY", 0.0)    # exact, no skipping
     radar = RadarParams(samples_per_chirp=128, chirps_per_frame=16, num_rx_channels=4)
-    simulator = RadarSimulator(radar, make_scenario(list(SCENARIOS)[1]), seed=0)
+    simulator = RadarSimulator(radar, make_scenario("Airspace: drones vs birds"), seed=0)
     simulator.multipath_enabled = False          # the brute force below is free space
     chirp_times_s = np.arange(radar.chirps_per_frame) * radar.chirp_duration_s
     positions_m, rcs_m2, factors = simulator._target_scatterers(chirp_times_s)

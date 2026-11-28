@@ -792,6 +792,8 @@ LIBRARY = {
 
 
 SCENARIOS = {
+    # the project's main question, and the scene the app opens with
+    "Basic: can the radar see a drone?": ["drone"],
     "Street: car, pedestrian, drone, turbine": ["car", "pedestrian", "drone", "turbine"],
     "Airspace: drones vs birds": ["drone", "fixed_wing", "bird", "flock", "helicopter"],
     "Bird vs quadcopter (side by side)": ["bird", "drone"],
@@ -799,6 +801,13 @@ SCENARIOS = {
 
 
 def make_scenario(name: str) -> list[Target]:
+    if name.startswith("Basic"):
+        # one consumer quadcopter (Mavic class) flying toward and away from the radar,
+        # 12 m up, between 70 m and 25 m (always inside the beam): its rotors' micro-Doppler
+        # is easy to see
+        return [LIBRARY["Consumer quadcopter (Mavic class)"](0).copy(
+            name="Drone", motion="back_and_forth", start_x_m=0.0, start_y_m=70.0,
+            altitude_m=12.0, speed_mps=5.0, heading_deg=180.0, patrol_length_m=45.0)]
     targets = [make_preset(kind, i) for i, kind in enumerate(SCENARIOS[name])]
     if name.startswith("Bird vs quadcopter"):
         # same place, same speed, so only the micro-Doppler tells them apart

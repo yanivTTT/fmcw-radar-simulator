@@ -325,14 +325,19 @@ class Wav2Vec2Window(QtWidgets.QWidget):
 class RadarWindow(QtWidgets.QMainWindow):
     def __init__(self):
         super().__init__()
-        self.setWindowTitle("FMCW Radar Simulator")
+        self.setWindowTitle("FMCW Radar Simulator — can this radar see a drone?")
         self.resize(1700, 1000)
 
         self.radar = RadarParams()
         self.targets: list[Target] = default_scenario()
         self.simulator = RadarSimulator(self.radar, self.targets)
         self.simulator.stft_hop_chirps = self.simulator.stft_window_chirps // 2
+        # the opening scene is the basic question: keep the view on the drone (static clutter
+        # removed, wind-blown bushes off); every effect can be switched back on in the panel
+        self.simulator.mti_enabled = True
+        self.simulator.vegetation_enabled = False
         self.simulator.reconfigure()
+        self._recent_detections: dict[str, deque] = {}
         self.candidate_specs: list[RadarSpec] = [spec.copy() for spec in EXAMPLE_SPECS]
 
         self.sim_time_s = 0.0
@@ -459,7 +464,17 @@ class RadarWindow(QtWidgets.QMainWindow):
         live_splitter.setStretchFactor(0, 5)
         live_splitter.setStretchFactor(1, 1)
         live_splitter.setSizes([800, 180])
-        return live_splitter
+        # the project's question, answered in plain words above the plots
+        self.verdict_label = QtWidgets.QLabel()
+        self.verdict_label.setWordWrap(True)
+        self.verdict_label.setStyleSheet(
+            "QLabel { font-size: 15pt; padding: 6px 10px; border-radius: 6px; }")
+        live = QtWidgets.QWidget()
+        live_layout = QtWidgets.QVBoxLayout(live)
+        live_layout.setContentsMargins(0, 0, 0, 0)
+        live_layout.addWidget(self.verdict_label)
+        live_layout.addWidget(live_splitter, 1)
+        return live
 
     def _build_simulation_group(self):
         box = QtWidgets.QGroupBox("Simulation")
@@ -1791,6 +1806,7 @@ class RadarWindow(QtWidgets.QMainWindow):
                 brush=[pg.mkBrush(target.color) for target in self.targets], pen=None)
 
         self._update_truth_table(frame)
+        self._update_verdict(frame)
         frames_per_second = 0.0
         if len(self._frame_wall_times) > 2:
             frames_per_second = (len(self._frame_wall_times) - 1) / max(
@@ -1801,6 +1817,28 @@ class RadarWindow(QtWidgets.QMainWindow):
             f"{frames_per_second:4.1f} fps &nbsp;|&nbsp; CFAR detections: <b>{num_detections}</b>"
             f" &nbsp;|&nbsp; "
             f"{'MTI on (static returns removed)' if self.simulator.mti_enabled else 'MTI off'}")
+
+    def _update_verdict(self, frame):
+        """Banner: is the drone (or the selected target) detected right now?"""
+        if not frame.truth:
+            self.verdict_label.setText("Add a target to see whether the radar detects it.")
+            self.verdict_label.setStyleSheet(self.verdict_label.styleSheet().split("QLabel")[0]
+                                             + "QLabel { font-size: 15pt; padding: 6px 10px; }")
+            return
+        drones = [i for i, t in enumerate(self.targets) if t.kind in ("drone", "fixed_wing")]
+        selected = self.target_list.currentRow()
+        index = drones[0] if drones and selected not in drones else max(selected, 0)
+        index = min(index, len(frame.truth) - 1)
+        truth = frame.truth[index]
+        recent = self._recent_detections.setdefault(truth.name, deque(maxlen=40))
+        recent.append(bool(truth.detected and self.simulator.cfar_enabled))
+        text = detection_verdict(truth, self.radar, list(recent),
+                                 self.simulator.cfar_threshold_db)
+        colour = "#1d4a2c" if truth.detected else "#5e1f22"
+        self.verdict_label.setStyleSheet(
+            "QLabel { font-size: 15pt; padding: 6px 10px; border-radius: 6px; "
+            f"background: {colour}; color: white; }}")
+        self.verdict_label.setText(text)
 
     def _update_truth_table(self, frame):
         radar = self.radar
@@ -1833,6 +1871,27 @@ class RadarWindow(QtWidgets.QMainWindow):
                 item = table.item(row, column)
                 item.setText(text)
                 item.setForeground(color)
+
+
+def detection_verdict(truth, radar, recent, threshold_db):
+    """One plain sentence: is this target detected, and why (not)?"""
+    seen = 100 * np.mean(recent) if recent else 0.0
+    where = (f"{truth.range_m:.0f} m away, {abs(truth.radial_velocity_mps):.1f} m/s "
+             f"{'away' if truth.radial_velocity_mps > 0 else 'toward the radar'}")
+    history = f" · detected in {seen:.0f} % of the last {len(recent)} frames"
+    if truth.detected:
+        return (f"✔ {truth.name} DETECTED — {where}, signal {truth.snr_db:.0f} dB above "
+                f"the noise{history}")
+    if not np.isfinite(truth.snr_db) or truth.range_m >= radar.max_range_m:
+        why = f"beyond the radar's {radar.max_range_m:.0f} m maximum range"
+    elif (abs(truth.azimuth_deg) > radar.azimuth_beamwidth_deg / 2
+          or abs(truth.elevation_deg - radar.beam_tilt_deg) > radar.elevation_beamwidth_deg / 2):
+        why = "outside the radar's field of view"
+    elif truth.snr_db < threshold_db + 3.0:
+        why = f"too weak: signal {truth.snr_db:.0f} dB, the detector needs ≈{threshold_db:.0f} dB"
+    else:
+        why = "masked right now (slow, near clutter, or a fading echo)"
+    return f"✘ {truth.name} NOT DETECTED — {where}; {why}{history}"
 
 
 def apply_dark_theme(app):

@@ -1,5 +1,21 @@
 # FMCW Radar Simulator
 
+**Main question: given a radar's parameters, can it see a drone?**
+
+Open the app and it starts on exactly that: one consumer quadcopter (Mavic class,
+rotors at ~110 rev/s) flying toward and away from a 77 GHz radar, 12 m up, between 70 m
+and 25 m. The banner above the plots answers in plain words, every frame: **DETECTED** or
+**NOT DETECTED**, the drone's distance and speed, how strong its echo is, and how often
+it was detected recently. If it is missed, the banner says why (too weak, outside the
+field of view, beyond the maximum range, or masked).
+
+To try another radar, change its parameters in the **Radar** box (the *Datasheet* tab
+takes shop-style specs, or load an example radar) and watch the banner. The micro-Doppler
+spectrogram follows the drone, so its rotor blades are visible too.
+
+Everything else (other targets, the ground, weather, radar hardware, comparing radars,
+and comparing with real recordings) is described below.
+
 An interactive FMCW (frequency-modulated continuous-wave) radar simulator. Describe
 a radar the way a shop or datasheet does, put cars, people, drones, birds and
 helicopters in a 3-D scene, and watch the full processing chain in real time,
