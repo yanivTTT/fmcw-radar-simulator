@@ -76,7 +76,8 @@ def test_helicopter_and_turbine_add_little_frame_time():
     radar, _ = spec_to_params(EXAMPLE_SPECS[2])                   # 77 GHz corner radar
     empty = _frame_seconds(radar, [])
     busy = _frame_seconds(radar, [make_preset("helicopter"), make_preset("turbine", 1)])
-    assert busy - empty < 0.25
+    # relative to an empty frame, so the check does not depend on how fast the machine is
+    assert busy - empty < 0.6 * empty
 
 
 # ------------------------------------------------------- fluctuation (task 2)
